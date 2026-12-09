@@ -10,6 +10,11 @@
 //! `.previous` loader in `EFI/<ID>/`, or a loader this OS shipped (its
 //! SHA-256 is in `shipped-loaders` for this OS's ID). No state file is
 //! needed, so the rule works on a mutable system and on a 1.0 ESP.
+//! Exception: recab 1.0's `EFI/systemd/systemd-boot<arch>.efi` counts as
+//! ours by hash only when the ESP also holds our own boot entries
+//! (`loader/entries/<id>-*.conf`). A byte-identical Fedora systemd-boot on
+//! a shared ESP (the same build) is foreign: it is left alone, and a
+//! firmware entry pointing at it is not ours.
 //!
 //! Install (`recab init`): the root's loader into `EFI/<ID>/` whatever is
 //! there, the fallback only when absent or ours (`--take-fallback` moves a
@@ -206,7 +211,8 @@ impl Layout {
 
     /// A firmware entry's file path (`\EFI\...`) is one of ours: under
     /// `\EFI\<ID>\`, or recab 1.0's `\EFI\systemd\systemd-boot*.efi` while
-    /// that file is ours.
+    /// that file is ours (which needs our own entries on the ESP, so a
+    /// byte-identical Fedora loader on a shared ESP does not match).
     pub fn is_ours_entry_file(&self, file: &str) -> bool {
         let lower = crate::firmware::esp_relative(file).to_ascii_lowercase();
         if lower.starts_with(&format!("efi/{}/", self.os.id)) {
@@ -214,7 +220,57 @@ impl Layout {
         }
         lower.starts_with("efi/systemd/systemd-boot")
             && lower.ends_with(".efi")
-            && matches!(self.owner(&self.legacy_rel()), Ok(Owner::Ours))
+            && matches!(self.legacy_is_ours(), Ok(true))
+    }
+
+    /// recab 1.0's copy (`EFI/systemd/systemd-boot<arch>.efi`) is ours when
+    /// its bytes are ours and the ESP holds our own boot entries
+    /// (`loader/entries/<id>-*.conf`): only then did recab 1.0 write it. On
+    /// a shared ESP a byte-identical file without our entries belongs to
+    /// another system.
+    fn legacy_is_ours(&self) -> Result<bool> {
+        if self.owner(&self.legacy_rel())? != Owner::Ours {
+            return Ok(false);
+        }
+        let dir = self.esp.join("loader/entries");
+        let Ok(read) = fs::read_dir(&dir) else {
+            return Ok(false);
+        };
+        let want = format!("{}-", self.os.id.to_ascii_lowercase());
+        for entry in read.filter_map(|entry| entry.ok()) {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .starts_with(&want)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether a firmware entry names recab 1.0's copy
+    /// (`EFI/systemd/systemd-boot<arch>.efi`) on the ESP `esp`: then another
+    /// OS boots through it, and it is left alone even when its bytes match
+    /// a loader this OS shipped. 1.0 wrote no firmware entries and this OS's
+    /// own entries name `EFI/<ID>/`, so any entry naming the legacy file is
+    /// not ours. Entries that do not decode name nothing we can check.
+    pub fn legacy_claimed_by_other(&self, efi: &Efi, esp: &Partition) -> Result<bool> {
+        let want = self.legacy_rel().replace('/', "\\").to_ascii_lowercase();
+        let same_disk = esp.partuuid.as_deref().map(str::to_ascii_lowercase);
+        for (_, option) in crate::firmware::entries(efi)? {
+            let file = option.file.as_deref().unwrap_or_default().to_ascii_lowercase();
+            let same_file = file.trim_start_matches('\\') == want;
+            let same_esp = match (&option.partuuid, &same_disk) {
+                (Some(a), Some(b)) => a.to_ascii_lowercase() == *b,
+                _ => false,
+            };
+            if same_file && same_esp {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Write `bytes` to `rel` (temporary file and rename, then the folder
@@ -287,8 +343,8 @@ impl Layout {
         }
         let mut notes = Vec::new();
         // The legacy copy is judged before EFI/<ID>/ changes, so that a 1.0
-        // loader counts by the shipped list.
-        let legacy_ours = self.owner(&self.legacy_rel())? == Owner::Ours;
+        // loader counts by the shipped list together with 1.0's entries.
+        let legacy_ours = self.legacy_is_ours()?;
         self.write(&self.loader_rel(), &bytes)?;
         let (fallback_before, fallback_written, note) = self.fallback(&bytes, take_fallback)?;
         notes.extend(note);

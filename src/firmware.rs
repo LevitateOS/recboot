@@ -258,6 +258,14 @@ pub fn ensure_entries(
     let existing = entries(efi)?;
     let mut order = boot_order(efi)?;
     let original_order = order.clone();
+    // Every `Boot####` name on the machine counts as taken, also one whose
+    // entry does not decode (a vendor entry with an unterminated
+    // description, for example): a new entry must never take its number.
+    let used: Vec<u16> = efi
+        .names(GLOBAL_GUID)?
+        .iter()
+        .filter_map(|name| boot_number(name))
+        .collect();
     let mine: Vec<(u16, bool)> = existing
         .iter()
         .filter(|(_, o)| o.partuuid.as_deref() == Some(partuuid.as_str()))
@@ -266,7 +274,6 @@ pub fn ensure_entries(
             is_ours(file).then(|| (*n, file.to_ascii_lowercase().ends_with(".previous")))
         })
         .collect();
-    let used: Vec<u16> = existing.iter().map(|(n, _)| *n).collect();
     let mut taken = Vec::new();
     let mut changed = false;
     let mut place = |previous: bool, wanted: Option<&Wanted>, taken: &mut Vec<u16>| -> Result<Option<u16>> {
