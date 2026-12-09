@@ -334,8 +334,17 @@ impl Layout {
         }
     }
 
-    /// Install the root's loader on a fresh install (no version check).
-    pub fn install(&self, root: &Path, take_fallback: bool) -> Result<Installed> {
+    /// Install the root's loader on a fresh install (no version check). The
+    /// legacy copy is removed only when it is ours and no firmware entry
+    /// names it: another OS boots through a claimed copy, so it is left
+    /// alone even when its bytes match a loader this OS shipped.
+    pub fn install(
+        &self,
+        root: &Path,
+        efi: &Efi,
+        esp: &Partition,
+        take_fallback: bool,
+    ) -> Result<Installed> {
         let source = self.source(root);
         let bytes = fs::read(&source).with_context(|| format!("reading '{}'", source.display()))?;
         if !crate::pe::is_systemd_boot(&bytes) {
@@ -344,12 +353,20 @@ impl Layout {
         let mut notes = Vec::new();
         // The legacy copy is judged before EFI/<ID>/ changes, so that a 1.0
         // loader counts by the shipped list together with 1.0's entries.
-        let legacy_ours = self.legacy_is_ours()?;
+        // A copy another OS's firmware entry names is left alone, even
+        // when its bytes match: deleting it would leave that entry dangling.
+        let legacy_ours =
+            !self.legacy_claimed_by_other(efi, esp)? && self.legacy_is_ours()?;
         self.write(&self.loader_rel(), &bytes)?;
         let (fallback_before, fallback_written, note) = self.fallback(&bytes, take_fallback)?;
         notes.extend(note);
         if legacy_ours {
             notes.extend(self.remove_legacy()?);
+        } else if self.read(&self.legacy_rel())?.is_some() {
+            notes.push(format!(
+                "{} was left as it is: it is not this OS's copy, or another system's firmware entry boots through it",
+                self.legacy_rel()
+            ));
         }
         Ok(Installed {
             fallback_before,
@@ -379,13 +396,15 @@ impl Layout {
     /// Refresh the loader from `root` after a proven boot:
     /// 1. room on the ESP for twice what may be written, else refuse;
     /// 2. first run on this ESP (no `EFI/<ID>/` loader): recab 1.0's copy,
-    ///    when ours, becomes `.previous`, and the root's loader is installed
+    ///    when ours and no other system's firmware entry names it, becomes
+    ///    `.previous`, and the root's loader is installed
     ///    whatever its version;
     /// 3. else the root's loader replaces the ESP's only when strictly newer
     ///    (a rollback never downgrades), the old one becoming `.previous`;
     /// 4. the fallback follows when it is ours;
     /// 5. the firmware entries (main, and previous while `.previous` exists);
-    /// 6. recab 1.0's copy is removed when ours and no entry needs it.
+    /// 6. recab 1.0's copy is removed when ours, no firmware entry names
+    ///    it, and no entry needs it.
     pub fn refresh(&self, root: &Path, efi: &Efi, esp: &Partition) -> Result<Refreshed> {
         let source = self.source(root);
         let new = fs::read(&source).with_context(|| format!("reading '{}'", source.display()))?;
@@ -402,10 +421,18 @@ impl Layout {
         let mut notes = Vec::new();
         let current = self.read(&self.loader_rel())?;
         let legacy = self.read(&self.legacy_rel())?;
-        let legacy_ours = match &legacy {
-            Some(bytes) => self.is_ours_bytes(bytes)?,
-            None => false,
-        };
+        // Another OS's firmware entry boots through a legacy copy that is
+        // byte-identical to a loader we shipped: it is left alone (no
+        // `.previous` from it, no removal), while `EFI/<ID>/` is still
+        // installed below.
+        let legacy_claimed = self.legacy_claimed_by_other(efi, esp)?;
+        if legacy_claimed && legacy.is_some() {
+            notes.push(format!(
+                "{} was left as it is: another system's firmware entry boots through it",
+                self.legacy_rel()
+            ));
+        }
+        let legacy_ours = !legacy_claimed && self.legacy_is_ours()?;
         let loader = match &current {
             None => {
                 if let (Some(bytes), true) = (&legacy, legacy_ours) {
