@@ -15,6 +15,7 @@ pub mod firmware;
 pub mod loader;
 pub mod os;
 pub mod pe;
+pub mod secure_boot;
 pub mod vars;
 
 pub use error::{is_refused, is_unavailable, refused, unavailable};

@@ -53,7 +53,14 @@ struct Status {
     fallback: String,
     firmware_writable: Option<String>,
     firmware_entries: Vec<FirmwareEntry>,
-    secure_boot: Option<bool>,
+    /// `on`, `off`, `setup-mode` (no keys enrolled yet) or `unknown`.
+    secure_boot: String,
+    /// Whether this OS's Secure Boot CA is in the firmware's MOK list:
+    /// `enrolled`, `not-enrolled`, `no-key` (nothing staged on the ESP) or
+    /// `unknown`.
+    mok: String,
+    /// The kernel's active lockdown level, or null when it cannot be read.
+    lockdown: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -107,7 +114,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 })
                 .collect();
             let status = Status {
-                schema_version: 1,
+                schema_version: 2,
                 esp: checked.partition.device.display().to_string(),
                 esp_warnings: checked.warnings,
                 loader: layout.loader_rel(),
@@ -117,7 +124,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 fallback: layout.owner(&layout.fallback_rel())?.word().to_string(),
                 firmware_writable: efi.can_write().err(),
                 firmware_entries: entries,
-                secure_boot: efi.secure_boot(),
+                secure_boot: recboot::secure_boot::mode(&efi).to_string(),
+                mok: recboot::secure_boot::mok(&efi, mount, &layout.os).word().to_string(),
+                lockdown: recboot::secure_boot::lockdown(),
             };
             if json {
                 println!("{}", serde_json::to_string_pretty(&status)?);
@@ -228,9 +237,16 @@ fn print_status(s: &Status, layout: &Layout) {
             if e.file_exists { "" } else { " (the file is missing)" }
         );
     }
-    match s.secure_boot {
-        Some(true) => println!("Secure Boot: on"),
-        Some(false) => println!("Secure Boot: off"),
-        None => println!("Secure Boot: unknown"),
+    match s.secure_boot.as_str() {
+        "on" => println!("Secure Boot: on"),
+        "off" => println!("Secure Boot: off"),
+        "setup-mode" => println!("Secure Boot: setup mode (no keys enrolled yet)"),
+        _ => println!("Secure Boot: unknown"),
+    }
+    let mok = recboot::secure_boot::Mok::from_word(&s.mok);
+    println!("Secure Boot key: {}", mok.map(|m| m.text()).unwrap_or("unknown"));
+    match &s.lockdown {
+        Some(level) => println!("Kernel lockdown: {level}"),
+        None => println!("Kernel lockdown: unknown"),
     }
 }

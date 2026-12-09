@@ -23,9 +23,16 @@ installed system, in both install modes. It never runs `bootctl` or
 ## Commands
 
 ```sh
-recboot status [--json]                 # the ESP, the loaders, the fallback, the firmware entries
+recboot status [--json]                 # the ESP, the loaders, the fallback, the firmware entries, Secure Boot state
 recboot refresh [--after-boot] [--json] # put the root's systemd-boot on the ESP when newer
 ```
+
+`status` also reports the Secure Boot state: whether the firmware has it on,
+off, in setup mode or unknown; whether this OS's Secure Boot key (staged on
+the ESP as `EFI/<ID>/enroll-<ID>-key.cer`) is in the firmware's MOK list
+(`enrolled`, `not-enrolled`, `no-key`, `unknown`); and the kernel's lockdown
+level. `status --json` is schema 2 for these fields (added, never removed:
+readers ignore fields they do not know).
 
 `refresh` compares the booted root's `usr/lib/systemd/boot/efi/systemd-boot<arch>.efi`
 with the ESP's: a newer one replaces it (the old one becomes `.previous`, the
@@ -65,5 +72,6 @@ line to add (`LEVITATE_ALLOW_UNLISTED_LOADER=1` overrides for a test build).
 | `src/firmware.rs` | `Boot####` load options (encode, decode) and `BootOrder` |
 | `src/loader.rs` | the loader layout, ownership, install, refresh, the private ESP |
 | `src/pe.rs` | reading systemd-boot's version from its `.sdmagic` section |
+| `src/secure_boot.rs` | the Secure Boot state: firmware mode, the MOK list check, the lockdown level |
 | `src/os.rs` | the os-release `ID` and `NAME` |
 | `src/main.rs` | the CLI |
