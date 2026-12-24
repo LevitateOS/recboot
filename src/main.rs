@@ -88,7 +88,17 @@ fn main() -> ExitCode {
         Ok(code) => code,
         Err(err) => {
             eprintln!("recboot: {err:#}");
-            ExitCode::from(if recboot::is_refused(&err) { 21 } else { 1 })
+            let denied = err
+                .chain()
+                .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+                .any(|cause| cause.kind() == std::io::ErrorKind::PermissionDenied);
+            ExitCode::from(if recboot::is_refused(&err) {
+                21
+            } else if denied {
+                13
+            } else {
+                1
+            })
         }
     }
 }

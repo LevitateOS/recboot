@@ -51,7 +51,8 @@ once per boot, after `recab-started`, on systems started through UEFI.
 
 `refresh --json` prints `{schema_version, loader, firmware_entry, notes}`:
 `loader` is `current`, `updated`, `migrated`, `waited` or `failed: <text>`;
-`firmware_entry` is `ok`, `cannot-write: <text>` or null. A refusal exits 21.
+`firmware_entry` is `ok`, `cannot-write: <text>` or null. A refusal exits 21,
+a file this account may not read or write exits 13, any other failure exits 1.
 
 ## Which loader files are this OS's
 
