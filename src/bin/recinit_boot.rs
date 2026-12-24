@@ -388,10 +388,17 @@ fn read_gpt_partuuids(disk_path: &str) -> HashMap<u32, String> {
         return map;
     };
     let mut lba1 = [0u8; 512];
-    if f.seek(SeekFrom::Start(512)).is_err() || f.read_exact(&mut lba1).is_err() {
-        return map;
+    let mut sector_size = 0u64;
+    for candidate in [512u64, 4096u64] {
+        if f.seek(SeekFrom::Start(candidate)).is_err() || f.read_exact(&mut lba1).is_err() {
+            continue;
+        }
+        if &lba1[0..8] == b"EFI PART" {
+            sector_size = candidate;
+            break;
+        }
     }
-    if &lba1[0..8] != b"EFI PART" {
+    if sector_size == 0 {
         return map;
     }
     let part_entry_lba = u64::from_le_bytes(lba1[72..80].try_into().unwrap());
@@ -402,7 +409,7 @@ fn read_gpt_partuuids(disk_path: &str) -> HashMap<u32, String> {
     }
     let total = (num_entries as usize) * entry_size;
     let mut buf = vec![0u8; total];
-    if f.seek(SeekFrom::Start(part_entry_lba * 512)).is_err() || f.read_exact(&mut buf).is_err() {
+    if f.seek(SeekFrom::Start(part_entry_lba * sector_size)).is_err() || f.read_exact(&mut buf).is_err() {
         return map;
     }
     for i in 0..num_entries {
@@ -524,7 +531,7 @@ fn scan_block_devices() -> Vec<DevInfo> {
             let parent = fs::canonicalize(&sys_dir)
                 .ok()
                 .and_then(|p| p.parent().and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned())));
-            if let Some(parent_name) = parent {
+            let from_gpt = if let Some(parent_name) = parent {
                 let parent_dev = format!("/dev/{parent_name}");
                 let table = gpt_cache
                     .entry(parent_dev.clone())
@@ -532,7 +539,8 @@ fn scan_block_devices() -> Vec<DevInfo> {
                 table.get(&pnum).cloned()
             } else {
                 None
-            }
+            };
+            from_gpt.or_else(|| blkid_value(&dev_path, "PARTUUID").map(|s| s.to_ascii_lowercase()))
         } else {
             None
         };

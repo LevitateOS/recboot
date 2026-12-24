@@ -123,6 +123,7 @@ fn main() {
         }
     }
 
+    let _ = std::fs::write("/run/rec-power.pid", format!("{}\n", std::process::id()));
     let _ = std::env::set_current_dir("/");
     let _ = Command::new("/sbin/openrc").arg("shutdown").status();
 
