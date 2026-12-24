@@ -3,25 +3,31 @@
 //! Uses only `std` + `libc` so the static musl binary stays small and fast.
 //! Preserves every contract, log line, warning, error message, and security
 //! invariant of `tools/recinit/templates/init_installed.template`.
+//!
+//! It is process 1: when it ends, for whatever reason, the kernel panics. So
+//! it does not go through Rust's own start (`no_main`), which aborts when the
+//! kernel gave it no console and `/dev/null` is not there yet, and a panic
+//! ends like every other failure ([`stop_here`]).
+#![no_main]
 
-use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::os::unix::io::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::{AsRawFd, IntoRawFd};
 use std::os::unix::process::CommandExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const BLKROSET: libc::c_ulong = 0x125d;
+const BLKROSET: libc::Ioctl = 0x125d;
 const EXT2_SUPER_MAGIC: u16 = 0xEF53;
 const EXT2_VALID_FS: u16 = 0x0001;
 const EXT2_ERROR_FS: u16 = 0x0002;
 const EXT3_FEATURE_INCOMPAT_RECOVER: u32 = 0x0004;
+const EXT4_FEATURE_RO_COMPAT_ORPHAN_PRESENT: u32 = 0x10000;
 
 fn env_str(key: &str, default: &str) -> String {
     std::env::var(key).unwrap_or_else(|_| default.to_string())
@@ -84,16 +90,8 @@ struct Config {
 
 impl Config {
     fn from_env() -> Self {
-        // Read `# recab-kernel-release=...` directly from /init if present so
-        // tests that patch /init's header (e.g. ab-bad-boot-files) are honored.
-        let init_release = fs::read_to_string("/init").ok().and_then(|text| {
-            text.lines()
-                .find_map(|l| l.strip_prefix("# recab-kernel-release="))
-                .map(|s| s.trim().to_string())
-        });
         Self {
-            kernel_release: init_release
-                .unwrap_or_else(|| env_str("RECINIT_KERNEL_RELEASE", "")),
+            kernel_release: env_str("RECINIT_KERNEL_RELEASE", ""),
             boot_modules: env_words("RECINIT_BOOT_MODULES"),
             luks_keyboards: env_words("RECINIT_LUKS_KEYBOARDS"),
             modules_dir: env_str("RECINIT_MODULES_DIR", "/usr/lib/modules"),
@@ -207,17 +205,22 @@ fn parse_cmdline(cfg: &Config) -> Cmdline {
     c
 }
 
+/// To the kernel log. The device is opened for every line: the kernel lets one
+/// open file log ten lines in five seconds and drops the rest without an
+/// error. The first one stays open for the lines after `/dev` moved away.
 fn msg(text: &str) {
     static KMSG: OnceLock<Mutex<Option<File>>> = OnceLock::new();
     let line = format!("initramfs: {text}\n");
-    let cell = KMSG.get_or_init(|| {
-        Mutex::new(OpenOptions::new().write(true).open("/dev/kmsg").ok())
-    });
-    if let Ok(mut guard) = cell.lock() {
-        if let Some(f) = guard.as_mut() {
-            if f.write_all(line.as_bytes()).is_ok() {
-                return;
-            }
+    let open = || OpenOptions::new().write(true).open("/dev/kmsg").ok();
+    let kept = KMSG.get_or_init(|| Mutex::new(open()));
+    if let Some(mut file) = open() {
+        if file.write_all(line.as_bytes()).is_ok() {
+            return;
+        }
+    }
+    if let Ok(mut kept) = kept.lock() {
+        if kept.as_mut().is_some_and(|f| f.write_all(line.as_bytes()).is_ok()) {
+            return;
         }
     }
     let _ = std::io::stdout().write_all(line.as_bytes());
@@ -235,19 +238,33 @@ fn fail(cfg: &Config, cmd: &Cmdline, text: &str) -> ! {
     say(&format!("ERROR: {text}"));
     if cmd.fail_reboot {
         say(&format!("{} is set: rebooting.", cfg.fail_reboot_option));
-        unsafe {
-            libc::sync();
-            libc::reboot(libc::LINUX_REBOOT_CMD_RESTART);
-        }
+        stop_here(true);
     }
     if cmd.immutable {
         say("If this root was just updated or picked once, switch the computer off and on: the boot default starts.");
         say("To start the other root, restart and pick it in the boot menu. To repair this root, start the other root and run 'recab copy'.");
     }
-    say("Dropping to an emergency shell. Leaving it stops the machine.");
-    let err = Command::new("/bin/busybox").arg("sh").exec();
-    eprintln!("initramfs: exec shell failed: {err}");
-    std::process::exit(1);
+    // Some laptops' keyboards need a driver of their own to type here.
+    load_modules(cfg, &cfg.luks_keyboards);
+    stop_here(false)
+}
+
+/// The end of a boot that cannot go on: a restart, or a shell. Never returns,
+/// also when there is no shell any more.
+fn stop_here(reboot: bool) -> ! {
+    if !reboot {
+        say("Dropping to an emergency shell. Leaving it stops the machine.");
+        let err = Command::new("/bin/busybox").arg("sh").exec();
+        say(&format!("ERROR: the shell did not start ({err}); restarting in 10 seconds."));
+        std::thread::sleep(Duration::from_secs(10));
+    }
+    loop {
+        unsafe {
+            libc::sync();
+            libc::reboot(libc::LINUX_REBOOT_CMD_RESTART);
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
 }
 
 fn uname_release() -> String {
@@ -335,6 +352,8 @@ fn parse_mount_flags(opts: &str) -> (libc::c_ulong, String) {
             "nodiratime" => flags |= libc::MS_NODIRATIME,
             "relatime" => flags |= libc::MS_RELATIME,
             "strictatime" => flags |= libc::MS_STRICTATIME,
+            // The kernel's own defaults, which are no options to it.
+            "defaults" | "auto" | "suid" | "dev" | "exec" | "async" | "atime" | "diratime" => {}
             other => extra.push(other),
         }
     }
@@ -370,17 +389,6 @@ struct DevInfo {
     ext4_clean: bool,
 }
 
-fn format_guid_le(b: &[u8]) -> String {
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        b[3], b[2], b[1], b[0],
-        b[5], b[4],
-        b[7], b[6],
-        b[8], b[9],
-        b[10], b[11], b[12], b[13], b[14], b[15]
-    )
-}
-
 fn format_uuid_be(b: &[u8]) -> String {
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
@@ -392,46 +400,16 @@ fn format_uuid_be(b: &[u8]) -> String {
     )
 }
 
-fn read_gpt_partuuids(disk_path: &str) -> HashMap<u32, String> {
-    let mut map = HashMap::new();
-    let Ok(mut f) = File::open(disk_path) else {
-        return map;
-    };
-    let mut lba1 = [0u8; 512];
-    let mut sector_size = 0u64;
-    for candidate in [512u64, 4096u64] {
-        if f.seek(SeekFrom::Start(candidate)).is_err() || f.read_exact(&mut lba1).is_err() {
-            continue;
-        }
-        if &lba1[0..8] == b"EFI PART" {
-            sector_size = candidate;
-            break;
-        }
-    }
-    if sector_size == 0 {
-        return map;
-    }
-    let part_entry_lba = u64::from_le_bytes(lba1[72..80].try_into().unwrap());
-    let num_entries = u32::from_le_bytes(lba1[80..84].try_into().unwrap()).min(256);
-    let entry_size = u32::from_le_bytes(lba1[84..88].try_into().unwrap()) as usize;
-    if !(128..=4096).contains(&entry_size) {
-        return map;
-    }
-    let total = (num_entries as usize) * entry_size;
-    let mut buf = vec![0u8; total];
-    if f.seek(SeekFrom::Start(part_entry_lba * sector_size)).is_err() || f.read_exact(&mut buf).is_err() {
-        return map;
-    }
-    for i in 0..num_entries {
-        let off = (i as usize) * entry_size;
-        let type_guid = &buf[off..off + 16];
-        if type_guid.iter().all(|&b| b == 0) {
-            continue;
-        }
-        let unique_guid = &buf[off + 16..off + 32];
-        map.insert(i + 1, format_guid_le(unique_guid));
-    }
-    map
+/// The partition's PARTUUID as the kernel read it from the partition table;
+/// blkid's for a kernel that does not say (before 6.9).
+fn partuuid(sys_dir: &Path, dev_path: &str) -> Option<String> {
+    let uevent = fs::read_to_string(sys_dir.join("uevent")).unwrap_or_default();
+    uevent
+        .lines()
+        .find_map(|l| l.strip_prefix("PARTUUID="))
+        .map(str::to_string)
+        .or_else(|| blkid_value(dev_path, "PARTUUID"))
+        .map(|s| s.to_ascii_lowercase())
 }
 
 fn probe_fs(dev_path: &str) -> (Option<String>, Option<String>, Option<String>, bool) {
@@ -474,7 +452,18 @@ fn probe_fs(dev_path: &str) -> (Option<String>, Option<String>, Option<String>, 
         } else {
             "ext2"
         };
-        let clean = (state & EXT2_VALID_FS) != 0
+        let u32_at = |at: usize| u32::from_le_bytes([sb[at], sb[at + 1], sb[at + 2], sb[at + 3]]);
+        // Everything `e2fsck -p` looks at before it calls a filesystem clean.
+        // What it reads beyond that (checksums, group descriptors) the kernel
+        // checks when it mounts, and a mount that fails is followed by e2fsck.
+        // One checked by date is left to e2fsck: no clock can be trusted here.
+        let check_interval = u32_at(0x44);
+        let ro_compat = u32_at(0x64);
+        let last_orphan = u32_at(0xE8);
+        let clean = check_interval == 0
+            && last_orphan == 0
+            && (ro_compat & EXT4_FEATURE_RO_COMPAT_ORPHAN_PRESENT) == 0
+            && (state & EXT2_VALID_FS) != 0
             && (state & EXT2_ERROR_FS) == 0
             && (incompat & EXT3_FEATURE_INCOMPAT_RECOVER) == 0
             && (max_mnt_count <= 0 || mnt_count < max_mnt_count as u16);
@@ -544,7 +533,6 @@ fn has_partitions(sys_dir: &Path) -> bool {
 
 fn scan_block_devices(need_fs: bool) -> Vec<DevInfo> {
     let mut devs = Vec::new();
-    let mut gpt_cache: HashMap<String, HashMap<u32, String>> = HashMap::new();
     let Ok(entries) = fs::read_dir("/sys/class/block") else {
         return devs;
     };
@@ -568,36 +556,19 @@ fn scan_block_devices(need_fs: bool) -> Vec<DevInfo> {
                 format!("/dev/{name}")
             }
         } else {
-            format!("/dev/{name}")
+            // sysfs writes the `/` of a device name as `!`.
+            format!("/dev/{}", name.replace('!', "/"))
         };
         if !is_block_device(Path::new(&dev_path)) {
             continue;
         }
 
-        let part_num = fs::read_to_string(sys_dir.join("partition"))
-            .ok()
-            .and_then(|s| s.trim().parse::<u32>().ok());
+        let is_partition = sys_dir.join("partition").exists();
         // Skip whole disks that hold partitions: avoids probing them or spawning blkid.
-        if part_num.is_none() && !sys_dir.join("dm/name").exists() && has_partitions(&sys_dir) {
+        if !is_partition && !sys_dir.join("dm/name").exists() && has_partitions(&sys_dir) {
             continue;
         }
-        let partuuid = if let Some(pnum) = part_num {
-            let parent = fs::canonicalize(&sys_dir)
-                .ok()
-                .and_then(|p| p.parent().and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned())));
-            let from_gpt = if let Some(parent_name) = parent {
-                let parent_dev = format!("/dev/{parent_name}");
-                let table = gpt_cache
-                    .entry(parent_dev.clone())
-                    .or_insert_with(|| read_gpt_partuuids(&parent_dev));
-                table.get(&pnum).cloned()
-            } else {
-                None
-            };
-            from_gpt.or_else(|| blkid_value(&dev_path, "PARTUUID").map(|s| s.to_ascii_lowercase()))
-        } else {
-            None
-        };
+        let partuuid = is_partition.then(|| partuuid(&sys_dir, &dev_path)).flatten();
 
         let (fstype, uuid, label, ext4_clean) = if need_fs {
             probe_fs(&dev_path)
@@ -690,37 +661,57 @@ fn wait_for_tag(cfg: &Config, cmd: &Cmdline, spec: &str, err_msg: &str) -> (Stri
     }
 }
 
-/// Skip `e2fsck -p` when ext4 superblock is clean; otherwise run bounded
-/// `e2fsck -p` with timeout `secs` and return exit code (124 on timeout).
-fn check_ext4_with_state(dev_path: &str, already_clean: bool, secs: u64) -> i32 {
-    if already_clean {
-        return 0;
+fn is_ext(fstype: &str) -> bool {
+    matches!(fstype, "ext2" | "ext3" | "ext4")
+}
+
+/// `e2fsck -p` unless the superblock says `clean`.
+fn check_ext4(dev_path: &str, clean: bool, secs: u64) -> i32 {
+    if clean { 0 } else { e2fsck(dev_path, secs) }
+}
+
+/// The exit code of `child` (-1 for a signal), or `None` when it still runs
+/// after `limit`.
+fn exit_within(child: &mut Child, limit: Duration) -> Option<i32> {
+    let deadline = Instant::now() + limit;
+    let mut backoff_ms = 5u64;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status.code().unwrap_or(-1)),
+            Ok(None) if Instant::now() >= deadline => return None,
+            Ok(None) => {
+                std::thread::sleep(Duration::from_millis(backoff_ms));
+                backoff_ms = (backoff_ms * 2).min(50);
+            }
+            Err(_) => return Some(-1),
+        }
     }
+}
+
+/// `e2fsck -p`, its exit code. After `secs` seconds it is asked to stop, which
+/// lets it write what it repaired, and 5 seconds later killed: 124 or 137.
+fn e2fsck(dev_path: &str, secs: u64) -> i32 {
     let mut child = match Command::new("/usr/sbin/e2fsck")
         .args(["-p", dev_path])
         .stdin(Stdio::null())
         .spawn()
     {
         Ok(c) => c,
-        Err(_) => return -1,
-    };
-    let deadline = Instant::now() + Duration::from_secs(secs);
-    let mut backoff_ms = 5u64;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.code().unwrap_or(-1),
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return 124;
-            }
-            Ok(None) => {
-                std::thread::sleep(Duration::from_millis(backoff_ms));
-                backoff_ms = (backoff_ms * 2).min(50);
-            }
-            Err(_) => return -1,
+        Err(err) => {
+            msg(&format!("WARNING: e2fsck did not start: {err}"));
+            return -1;
         }
+    };
+    if let Some(code) = exit_within(&mut child, Duration::from_secs(secs)) {
+        return code;
     }
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    if exit_within(&mut child, Duration::from_secs(5)).is_some() {
+        return 124;
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    137
 }
 
 // ---------------------------------------------------------------------------
@@ -739,12 +730,62 @@ fn open_luks_key(dev: &str, name: &str, keyfile: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// What the consoles that ask for one passphrase share.
 #[derive(Default)]
-struct UnlockState {
-    opened_by: Option<String>,
-    refused: bool,
+struct Unlock {
+    state: Mutex<UnlockState>,
+    changed: Condvar,
 }
 
+#[derive(Default)]
+struct UnlockState {
+    /// The console the right passphrase was typed on.
+    opened_by: Option<String>,
+    refused: bool,
+    /// The consoles that still ask.
+    asking: usize,
+    /// Their running cryptsetups.
+    children: Vec<libc::pid_t>,
+}
+
+impl UnlockState {
+    fn decided(&self) -> bool {
+        self.opened_by.is_some() || self.refused
+    }
+}
+
+impl Unlock {
+    fn lock(&self) -> std::sync::MutexGuard<'_, UnlockState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn change(&self, how: impl FnOnce(&mut UnlockState)) {
+        how(&mut self.lock());
+        self.changed.notify_all();
+    }
+
+    /// Wait until `done`, at most `limit`.
+    fn wait_until(&self, limit: Duration, done: impl Fn(&UnlockState) -> bool) {
+        let deadline = Instant::now() + limit;
+        let mut state = self.lock();
+        while !done(&state) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            state = self
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+}
+
+/// Ask for the passphrase on the screen and on every console the kernel
+/// command line names, all at once. The first right answer counts. It fails
+/// when the tries of the screen or of the main console are used up, or when no
+/// console takes input.
 fn open_luks_prompt(cfg: &Config, dev: &str, name: &str, label: &str, initial_layout: &str) -> bool {
     let _ = fs::create_dir_all("/run/cryptsetup");
     let mut consoles = vec!["tty0".to_string()];
@@ -764,48 +805,41 @@ fn open_luks_prompt(cfg: &Config, dev: &str, name: &str, label: &str, initial_la
     ));
     let saved_printk = fs::read_to_string("/proc/sys/kernel/printk").unwrap_or_default();
     let _ = fs::write("/proc/sys/kernel/printk", "1\n");
-    let _ = fs::remove_dir_all("/run/unlock");
-    let _ = fs::create_dir_all("/run/unlock");
 
-    let notify = Arc::new((Mutex::new(UnlockState::default()), Condvar::new()));
-    let mut handles = Vec::new();
+    let unlock = Arc::new(Unlock::default());
+    unlock.lock().asking = consoles.len();
     for con in consoles.clone() {
-        let dev = dev.to_string();
-        let name = name.to_string();
-        let label = label.to_string();
-        let main_c = main_con.clone();
-        let init_layout = initial_layout.to_string();
-        let notify = Arc::clone(&notify);
-        handles.push(std::thread::spawn(move || {
-            ask_passphrase(&con, &main_c, &dev, &name, &label, &init_layout, &notify);
-        }));
+        let (main_con, dev, name, label, layout) = (
+            main_con.clone(),
+            dev.to_string(),
+            name.to_string(),
+            label.to_string(),
+            initial_layout.to_string(),
+        );
+        let shared = Arc::clone(&unlock);
+        let started = std::thread::Builder::new().spawn(move || {
+            ask_passphrase(&con, &main_con, &dev, &name, &label, &layout, &shared);
+            shared.change(|state| state.asking -= 1);
+        });
+        if started.is_err() {
+            unlock.change(|state| state.asking -= 1);
+        }
     }
+    unlock.wait_until(Duration::from_secs(u32::MAX.into()), |state| state.decided() || state.asking == 0);
 
-    let (lock, cvar) = &*notify;
+    // End the consoles that still wait: cryptsetup turns their echo back on.
     let opened_by = {
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while guard.opened_by.is_none() && !guard.refused {
-            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+        let state = unlock.lock();
+        for pid in &state.children {
+            unsafe { libc::kill(*pid, libc::SIGTERM) };
         }
-        guard.opened_by.clone()
+        state.opened_by.clone()
     };
-
-    // Kill any cryptsetup still waiting on the losing consoles.
-    for con in &consoles {
-        if let Ok(pid_txt) = fs::read_to_string(format!("/run/unlock/{con}")) {
-            if let Ok(pid) = pid_txt.trim().parse::<libc::pid_t>() {
-                unsafe {
-                    libc::kill(pid, libc::SIGTERM);
-                }
-            }
-        }
-    }
-    if let Some(ref winner) = opened_by {
-        for con in &consoles {
-            if con != winner {
-                if let Ok(mut f) = OpenOptions::new().write(true).open(format!("/dev/{con}")) {
-                    let _ = writeln!(f, "{label} was unlocked on another console.");
-                }
+    unlock.wait_until(Duration::from_secs(2), |state| state.asking == 0);
+    if let Some(winner) = &opened_by {
+        for con in consoles.iter().filter(|con| *con != winner) {
+            if let Ok(mut tty) = open_tty(con) {
+                let _ = writeln!(tty, "{label} was unlocked on another console.");
             }
         }
     }
@@ -815,6 +849,18 @@ fn open_luks_prompt(cfg: &Config, dev: &str, name: &str, label: &str, initial_la
     opened_by.is_some()
 }
 
+/// Never as process 1's controlling terminal: cryptsetup would then read every
+/// passphrase from that one.
+fn open_tty(con: &str) -> std::io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY)
+        .open(format!("/dev/{con}"))
+}
+
+/// Ask on `/dev/<con>` up to six times. On the screen every other try uses
+/// the US keyboard layout: the passphrase may have been set with either.
 fn ask_passphrase(
     con: &str,
     main_con: &str,
@@ -822,106 +868,90 @@ fn ask_passphrase(
     name: &str,
     label: &str,
     initial_layout: &str,
-    notify: &Arc<(Mutex<UnlockState>, Condvar)>,
+    unlock: &Unlock,
 ) {
-    let is_done = || {
-        notify
-            .0
-            .lock()
-            .map(|g| g.opened_by.is_some() || g.refused)
-            .unwrap_or(true)
-    };
-    let tty_path = format!("/dev/{con}");
-    let Ok(mut tty_out) = OpenOptions::new().write(true).open(&tty_path) else {
+    let Ok(mut tty) = open_tty(con) else {
         return;
     };
     let mut layout = initial_layout.to_string();
-    let _ = writeln!(tty_out);
     let _ = writeln!(
-        tty_out,
-        "{label} is encrypted. Type its passphrase or the recovery key and press Enter."
-    );
-    let _ = writeln!(
-        tty_out,
-        "Nothing shows while you type; opening it takes a few seconds."
+        tty,
+        "\n{label} is encrypted. Type its passphrase or the recovery key and press Enter.\n\
+         Nothing shows while you type; opening it takes a few seconds."
     );
     for try_no in 1..=6 {
-        if is_done() {
-            return;
-        }
         if con != "tty0" {
-            let _ = writeln!(tty_out, "Try {try_no} of 6.");
+            let _ = writeln!(tty, "Try {try_no} of 6.");
         } else if try_no == 1 || initial_layout == "us" {
-            let _ = writeln!(tty_out, "Try {try_no} of 6. Keyboard layout: {layout}");
+            let _ = writeln!(tty, "Try {try_no} of 6. Keyboard layout: {layout}");
         } else {
             let _ = writeln!(
-                tty_out,
+                tty,
                 "Try {try_no} of 6. Keyboard layout now: {layout}. Type the same keys again: the passphrase may have been set with this layout."
             );
         }
-        let Ok(tty_in) = OpenOptions::new().read(true).open(&tty_path) else {
+        let (Ok(input), Ok(output), Ok(errors)) = (tty.try_clone(), tty.try_clone(), tty.try_clone()) else {
             return;
         };
-        let Ok(tty_e) = OpenOptions::new().write(true).open(&tty_path) else {
-            return;
-        };
-        let Ok(tty_o) = OpenOptions::new().write(true).open(&tty_path) else {
-            return;
-        };
-        let mut child: Child = match Command::new("/usr/sbin/cryptsetup")
-            .env("DM_DISABLE_UDEV", "1")
-            .args(["open", "--tries", "1", dev, name])
-            .stdin(Stdio::from(tty_in))
-            .stdout(Stdio::from(tty_o))
-            .stderr(Stdio::from(tty_e))
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(_) => return,
-        };
-        let pid_file = format!("/run/unlock/{con}");
-        let _ = fs::write(&pid_file, format!("{}\n", child.id()));
-        let rc = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
-        let _ = fs::remove_file(&pid_file);
-        match rc {
-            0 => {
-                let _ = writeln!(tty_out, "{label} is unlocked; the system starts.");
-                if let Ok(mut g) = notify.0.lock() {
-                    g.opened_by = Some(con.to_string());
-                    notify.1.notify_all();
-                }
+        let mut child = {
+            // Started under the lock, so none starts after the others are ended.
+            let mut state = unlock.lock();
+            if state.decided() {
                 return;
             }
+            let child = Command::new("/usr/sbin/cryptsetup")
+                .env("DM_DISABLE_UDEV", "1")
+                .args(["open", "--tries", "1", dev, name])
+                .stdin(Stdio::from(input))
+                .stdout(Stdio::from(output))
+                .stderr(Stdio::from(errors))
+                .spawn();
+            match child {
+                Ok(child) => {
+                    state.children.push(child.id() as libc::pid_t);
+                    child
+                }
+                Err(err) => {
+                    let _ = writeln!(tty, "cryptsetup did not start: {err}");
+                    return;
+                }
+            }
+        };
+        let rc = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
+        let decided = {
+            let mut state = unlock.lock();
+            state.children.retain(|pid| *pid != child.id() as libc::pid_t);
+            state.decided()
+        };
+        if rc == 0 {
+            let _ = writeln!(tty, "{label} is unlocked; the system starts.");
+            unlock.change(|state| state.opened_by = Some(con.to_string()));
+            return;
+        }
+        if decided {
+            return;
+        }
+        match rc {
             2 => {}
-            1 => return,
+            1 => return, // nothing can be read here: no such serial port
             _ => {
-                let _ = writeln!(tty_out, "cryptsetup could not open {dev} (exit {rc}).");
+                let _ = writeln!(tty, "cryptsetup could not open {dev} (exit {rc}).");
                 break;
             }
         }
         if con == "tty0" && initial_layout != "us" {
-            layout = if layout == "us" {
-                initial_layout.to_string()
-            } else {
-                "us".to_string()
-            };
+            layout = if layout == "us" { initial_layout.to_string() } else { "us".to_string() };
             if !load_keymap(&layout) {
-                let _ = writeln!(
-                    tty_out,
-                    "WARNING: the keyboard layout {layout} could not be loaded."
-                );
+                let _ = writeln!(tty, "WARNING: the keyboard layout {layout} could not be loaded.");
             }
         }
     }
     let _ = writeln!(
-        tty_out,
+        tty,
         "{label} was not unlocked. Switch the computer off and on to try again."
     );
     if con == "tty0" || con == main_con {
-        if let Ok(mut g) = notify.0.lock() {
-            g.refused = true;
-            notify.1.notify_all();
-        }
+        unlock.change(|state| state.refused = true);
     }
 }
 
@@ -1360,7 +1390,10 @@ fn apply_requests(ctx: &SettingsCtx<'_>) -> Result<(), String> {
         let _ = fs::remove_file(&file).or_else(|_| fs::remove_dir_all(&file));
         return Ok(());
     }
-    let text = fs::read_to_string(&file).unwrap_or_default();
+    // Not read is not empty: the file is removed below.
+    let text = fs::read(&file)
+        .map_err(|e| format!("reading {} failed: {e}", strip_newroot(ctx.cfg, &file)))?;
+    let text = String::from_utf8_lossy(&text);
     let mut restore = String::new();
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("restore ") {
@@ -1483,10 +1516,10 @@ fn settings_mount(cfg: &Config, cmd: &Cmdline) -> Result<(String, String), Strin
             } else if fs::metadata(&src).map(|m| m.len()).unwrap_or(0) == 0 {
                 Some("empty")
             } else if cfg.settings_account_files_with_root.contains(file)
-                && !fs::read_to_string(&src)
+                && !fs::read(&src)
                     .unwrap_or_default()
-                    .lines()
-                    .any(|l| l.starts_with("root:"))
+                    .split(|b| *b == b'\n')
+                    .any(|l| l.starts_with(b"root:"))
             {
                 Some("no root: line")
             } else {
@@ -1564,42 +1597,19 @@ fn settings_mount(cfg: &Config, cmd: &Cmdline) -> Result<(String, String), Strin
 }
 
 // ---------------------------------------------------------------------------
-// Init resolvability check inside NEWROOT (no symlink escape)
+// Handing over to the installed system
 // ---------------------------------------------------------------------------
 
-fn init_is_executable(newroot: &Path, init_path: &str) -> bool {
-    let mut current = init_path.trim_start_matches('/').to_string();
-    for _ in 0..16 {
-        let mut norm = PathBuf::new();
-        for c in Path::new(&current).components() {
-            match c {
-                Component::Normal(n) => norm.push(n),
-                Component::ParentDir => {
-                    norm.pop();
-                }
-                _ => {}
-            }
-        }
-        let full = newroot.join(&norm);
-        let Ok(meta) = fs::symlink_metadata(&full) else {
-            return false;
-        };
-        if meta.file_type().is_symlink() {
-            let Ok(target) = fs::read_link(&full) else {
-                return false;
-            };
-            if target.is_absolute() {
-                current = target.to_string_lossy().trim_start_matches('/').to_string();
-            } else if let Some(parent) = norm.parent() {
-                current = parent.join(target).to_string_lossy().into_owned();
-            } else {
-                current = target.to_string_lossy().into_owned();
-            }
-            continue;
-        }
-        return meta.is_file() && (meta.permissions().mode() & 0o111 != 0);
-    }
-    false
+/// Whether `init` resolves inside the root, asked of the root's own shell: a
+/// root whose C library is broken fails here, where the boot can still say so
+/// and go back, and not after the initramfs is gone.
+fn init_resolves(newroot: &str, init: &str) -> bool {
+    Command::new("/bin/busybox")
+        .args(["chroot", newroot, "/bin/sh", "-c"])
+        .arg(format!("test -x {init}"))
+        .stdin(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 fn canonical_dev(path: &str) -> String {
@@ -1610,20 +1620,28 @@ fn canonical_dev(path: &str) -> String {
 }
 
 fn mount_early_vfs() {
-    let _ = mount_fs("proc", "/proc", "proc", 0, None);
-    let _ = mount_fs("sysfs", "/sys", "sysfs", 0, None);
-    // Skip devtmpfs mount if CONFIG_DEVTMPFS_MOUNT=y already mounted it.
-    if !Path::new("/dev/null").exists() {
-        let _ = mount_fs("devtmpfs", "/dev", "devtmpfs", 0, None);
-    }
+    let proc = mount_fs("proc", "/proc", "proc", 0, None);
+    let sys = mount_fs("sysfs", "/sys", "sysfs", 0, None);
+    // CONFIG_DEVTMPFS_MOUNT is for a kernel without an initramfs.
+    let dev = mount_fs("devtmpfs", "/dev", "devtmpfs", 0, None);
     if fs::metadata("/dev/console").is_ok_and(|m| m.file_type().is_char_device()) {
         if let Ok(con) = OpenOptions::new().read(true).write(true).open("/dev/console") {
-            let fd = con.as_raw_fd();
+            // One of the three itself when the kernel left them closed.
+            let fd = con.into_raw_fd();
             unsafe {
                 libc::dup2(fd, 0);
                 libc::dup2(fd, 1);
                 libc::dup2(fd, 2);
+                if fd > 2 {
+                    libc::close(fd);
+                }
             }
+        }
+    }
+    // Busy: the kernel or `/init` mounted it already.
+    for (what, result) in [("/proc", proc), ("/sys", sys), ("/dev", dev)] {
+        if let Some(err) = result.err().filter(|e| e.raw_os_error() != Some(libc::EBUSY)) {
+            msg(&format!("ERROR: mounting {what} failed: {err}"));
         }
     }
 }
@@ -1650,11 +1668,16 @@ fn delete_old_rootfs(dir: &Path, root_dev: u64) {
     }
 }
 
-fn native_switch_root(newroot: &str, init_path: &str) -> Result<(), std::io::Error> {
+/// Returns only when it failed.
+fn native_switch_root(newroot: &str, init_path: &str) -> std::io::Result<std::convert::Infallible> {
     use std::os::unix::fs::MetadataExt;
     let root_dev = fs::metadata("/")?.dev();
     let newroot_dev = fs::metadata(newroot)?.dev();
-    if newroot_dev == root_dev {
+    // Everything on / is deleted next: only ever an initramfs.
+    let mut fs_of_root: libc::statfs = unsafe { std::mem::zeroed() };
+    let in_memory = unsafe { libc::statfs(c"/".as_ptr(), &mut fs_of_root) } == 0
+        && matches!(fs_of_root.f_type as u32, 0x8584_58f6 | 0x0102_1994);
+    if newroot_dev == root_dev || !in_memory {
         return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
     }
     delete_old_rootfs(Path::new("/"), root_dev);
@@ -1665,15 +1688,37 @@ fn native_switch_root(newroot: &str, init_path: &str) -> Result<(), std::io::Err
         return Err(std::io::Error::last_os_error());
     }
     std::env::set_current_dir("/")?;
-    Err(Command::new(init_path).exec())
+    let mut init = Command::new(init_path);
+    // The system inherits what process 1 has; these were for this program.
+    for (key, _) in std::env::vars_os().filter(|(key, _)| key.as_bytes().starts_with(b"RECINIT_")) {
+        init.env_remove(key);
+    }
+    Err(init.exec())
 }
 
-fn main() {
-    if std::env::args().nth(1).as_deref() == Some("--version") {
+/// # Safety
+/// The C runtime calls it, with its own arguments.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn main(argc: libc::c_int, argv: *const *const libc::c_char) -> libc::c_int {
+    let asked = (argc > 1).then(|| unsafe { CStr::from_ptr(*argv.add(1)) });
+    if asked == Some(c"--version") {
         println!("recinit-boot {}", env!("CARGO_PKG_VERSION"));
-        return;
+        return 0;
     }
+    if unsafe { libc::getpid() } != 1 {
+        eprintln!("recinit-boot: starts an installed system as process 1 of its initramfs; it does nothing on a running one");
+        return 2;
+    }
+    std::panic::set_hook(Box::new(|panic| {
+        say(&format!("ERROR: recinit-boot failed: {panic}"));
+        let option = env_str("RECINIT_FAIL_REBOOT_OPTION", "rd.emergency=reboot");
+        let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+        stop_here(cmdline.split_whitespace().any(|word| word == option))
+    }));
+    boot()
+}
 
+fn boot() -> ! {
     mount_early_vfs();
     let cfg = Config::from_env();
     msg(&cfg.boot_banner);
@@ -1798,22 +1843,23 @@ fn main() {
         cmd.root_fstype = root_info.0.clone().unwrap_or_default();
     }
     let root_clean = root_info.3;
-    if cmd.immutable && !root_clean && set_blk_ro(&dev, false).is_err() {
+    if cmd.immutable && set_blk_ro(&dev, false).is_err() {
         fail(&cfg, &cmd, "Enabling unmounted root filesystem checks failed");
     }
-    match cmd.root_fstype.as_str() {
-        "ext2" | "ext3" | "ext4" => {
-            let rc = check_ext4_with_state(&dev, root_clean, 60);
-            if !(0..=3).contains(&rc) {
-                fail(
-                    &cfg,
-                    &cmd,
-                    &format!(
-                        "fsck of {dev} failed (e2fsck exit {rc}); the filesystem needs a manual repair"
-                    ),
-                );
-            }
+    let check_root = |clean: bool| {
+        let rc = check_ext4(&dev, clean, 60);
+        if !(0..=3).contains(&rc) {
+            fail(
+                &cfg,
+                &cmd,
+                &format!(
+                    "fsck of {dev} failed (e2fsck exit {rc}); the filesystem needs a manual repair"
+                ),
+            );
         }
+    };
+    match cmd.root_fstype.as_str() {
+        fstype if is_ext(fstype) => check_root(root_clean),
         "" => fail(&cfg, &cmd, &format!("cannot tell the filesystem type of {dev}")),
         other => msg(&format!("No fsck for {other}; mounting {dev} unchecked.")),
     }
@@ -1830,8 +1876,21 @@ fn main() {
         };
         let (flags, data) = parse_mount_flags(&opts);
         let data_opt = (!data.is_empty()).then_some(data.as_str());
-        if mount_fs(&dev, &cfg.newroot, &cmd.root_fstype, flags | libc::MS_RDONLY, data_opt).is_err()
-        {
+        let mount_root =
+            || mount_fs(&dev, &cfg.newroot, &cmd.root_fstype, flags | libc::MS_RDONLY, data_opt).is_ok();
+        let mut mounted = mount_root();
+        if !mounted && root_clean && is_ext(&cmd.root_fstype) {
+            // Its mark says clean, but the kernel refuses it: check it after all.
+            if cmd.immutable && set_blk_ro(&dev, false).is_err() {
+                fail(&cfg, &cmd, "Enabling unmounted root filesystem checks failed");
+            }
+            check_root(false);
+            if cmd.immutable && set_blk_ro(&dev, true).is_err() {
+                fail(&cfg, &cmd, "Locking the booted root device failed");
+            }
+            mounted = mount_root();
+        }
+        if !mounted {
             fail(
                 &cfg,
                 &cmd,
@@ -1847,7 +1906,7 @@ fn main() {
         let marker_path = format!("{}/{}", cfg.newroot, cfg.immutable_config);
         let marker = fs::read_to_string(&marker_path)
             .unwrap_or_else(|_| fail(&cfg, &cmd, "The A/B root has no slot marker"));
-        let mut parts = marker.split_whitespace();
+        let mut parts = marker.lines().next().unwrap_or("").split_whitespace();
         let slot = parts.next().unwrap_or("");
         let state = parts.next().unwrap_or("");
         let other = parts.next().unwrap_or("");
@@ -1913,19 +1972,25 @@ fn main() {
         if state_info.0.as_deref() != Some("ext4") {
             fail(&cfg, &cmd, "The /var partition is not ext4");
         }
-        let s_rc = check_ext4_with_state(&state_dev, state_info.3, 60);
+        let s_rc = check_ext4(&state_dev, state_info.3, 60);
         if !(0..=3).contains(&s_rc) {
             fail(&cfg, &cmd, "The /var partition needs a manual filesystem repair");
         }
         let var_dst = format!("{}/var", cfg.newroot);
-        if mount_fs(&state_dev, &var_dst, "ext4", 0, None).is_err() {
+        let mount_var = || mount_fs(&state_dev, &var_dst, "ext4", 0, None).is_ok();
+        // A mount that fails although the superblock says clean gets the check.
+        let mounted = mount_var()
+            || (state_info.3 && (0..=3).contains(&e2fsck(&state_dev, 60)) && mount_var());
+        if !mounted {
             fail(&cfg, &cmd, "Mounting the writable /var failed");
         }
 
         let roothome = PathBuf::from(&var_dst).join("roothome");
         if !roothome.is_dir() {
             let staging = PathBuf::from(&var_dst).join(".recab-roothome");
-            let _ = fs::remove_dir_all(&staging);
+            if l_exists(&staging) && fs::remove_dir_all(&staging).is_err() {
+                fail(&cfg, &cmd, "Clearing an interrupted root-home copy failed");
+            }
             if copy_all(&PathBuf::from(&cfg.newroot).join("root"), &staging).is_err() {
                 fail(&cfg, &cmd, "Preserving root's home failed");
             }
@@ -1994,7 +2059,10 @@ fn main() {
             msg("WARNING: the slot marker names no valid other root");
             None
         } else {
-            find_device_native(&cfg, &cmd, other, &devs, false)
+            find_device_native(&cfg, &cmd, other, &devs, false).or_else(|| {
+                // On another disk it may have appeared since.
+                find_device_native(&cfg, &cmd, other, &scan_block_devices(false), false)
+            })
         };
         if let Some(ref od) = other_dev {
             if canonical_dev(od) == canonical_dev(&dev) {
@@ -2029,10 +2097,10 @@ fn main() {
             }
         }
         if let Some(od) = other_dev {
-            if !other_clean && set_blk_ro(&od, false).is_err() {
+            if set_blk_ro(&od, false).is_err() {
                 msg(&format!("WARNING: making the other root {od} writable failed"));
             }
-            let rc = check_ext4_with_state(&od, other_clean, cfg.other_fsck_secs);
+            let rc = check_ext4(&od, other_clean, cfg.other_fsck_secs);
             if rc == 124 || rc == 137 {
                 msg(&format!(
                     "WARNING: checking the other root {od} took over {}s; not mounting it",
@@ -2044,15 +2112,13 @@ fn main() {
                 ));
             } else {
                 let other_mnt = format!("{}/run/recab/other", cfg.newroot);
+                let flags = libc::MS_NOSUID | libc::MS_NODEV;
+                let mount_other = || mount_fs(&od, &other_mnt, "ext4", flags, None).is_ok();
                 if fs::create_dir_all(&other_mnt).is_ok()
-                    && mount_fs(
-                        &od,
-                        &other_mnt,
-                        "ext4",
-                        libc::MS_NOSUID | libc::MS_NODEV,
-                        None,
-                    )
-                    .is_ok()
+                    && (mount_other()
+                        || (other_clean
+                            && (0..=3).contains(&e2fsck(&od, cfg.other_fsck_secs))
+                            && mount_other()))
                 {
                     msg(&format!("The other root {od} is unlocked at /run/recab/other."));
                 } else {
@@ -2066,7 +2132,7 @@ fn main() {
         }
     }
 
-    if !init_is_executable(Path::new(&cfg.newroot), &cfg.switch_root_init) {
+    if !init_resolves(&cfg.newroot, &cfg.switch_root_init) {
         fail(
             &cfg,
             &cmd,
@@ -2086,10 +2152,6 @@ fn main() {
     }
 
     msg("Switching root...");
-    let err = native_switch_root(&cfg.newroot, &cfg.switch_root_init);
-    msg(&format!("WARNING: native switch_root failed ({err:?}); falling back to busybox"));
-    let err = Command::new("/bin/busybox")
-        .args(["switch_root", &cfg.newroot, &cfg.switch_root_init])
-        .exec();
+    let Err(err) = native_switch_root(&cfg.newroot, &cfg.switch_root_init);
     fail(&cfg, &cmd, &format!("switch_root failed: {err}"));
 }

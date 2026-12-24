@@ -311,7 +311,7 @@ impl Layout {
                         self.path(&rel).display()
                     );
                 }
-                fs::rename(self.path(&rel), self.path(&saved))
+                target_root::rename_durable(&self.path(&rel), &self.path(&saved))
                     .with_context(|| format!("moving '{}' aside", self.path(&rel).display()))?;
                 self.write(&rel, bytes)?;
                 Ok((
