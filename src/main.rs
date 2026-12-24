@@ -1,18 +1,77 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use serde::Serialize;
+use std::os::fd::RawFd;
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use recboot::esp::{self, Level};
 use recboot::loader::{self, Layout};
 use recboot::vars::Efi;
 
-/// How often `refresh --after-boot` looks again, and for how long at most
-/// (recab's own startup timeout).
-const POLL: Duration = Duration::from_secs(10);
+/// Exponential backoff bounds for `refresh --after-boot` (starts at 200 ms,
+/// caps at 2 s) and total wait (recab's own startup timeout).
+const POLL_MIN: Duration = Duration::from_millis(200);
+const POLL_MAX: Duration = Duration::from_secs(2);
 const WAIT: Duration = Duration::from_secs(1800);
+
+static SIGNAL_PIPE_WR: AtomicI32 = AtomicI32::new(-1);
+
+extern "C" fn on_shutdown_signal(_sig: libc::c_int) {
+    let fd = SIGNAL_PIPE_WR.load(Ordering::Relaxed);
+    if fd >= 0 {
+        let b = [1u8];
+        unsafe {
+            libc::write(fd, b.as_ptr().cast(), 1);
+        }
+    }
+}
+
+/// Self-pipe woken immediately on SIGTERM/SIGINT so `recboot refresh --after-boot`
+/// exits in <5 ms during shutdown instead of sleeping.
+struct SignalWake(RawFd, RawFd);
+
+impl SignalWake {
+    fn new() -> Option<Self> {
+        let mut fds = [0 as RawFd; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } != 0 {
+            return None;
+        }
+        SIGNAL_PIPE_WR.store(fds[1], Ordering::Relaxed);
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = on_shutdown_signal as *const () as usize;
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut());
+            libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
+        }
+        Some(Self(fds[0], fds[1]))
+    }
+
+    /// Sleep up to `dur`, returning `true` immediately if a shutdown signal arrived.
+    fn wait(&self, dur: Duration) -> bool {
+        let mut pfd = libc::pollfd {
+            fd: self.0,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ms = dur.as_millis().min(i32::MAX as u128) as libc::c_int;
+        let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+        rc > 0 && (pfd.revents & libc::POLLIN != 0)
+    }
+}
+
+impl Drop for SignalWake {
+    fn drop(&mut self) {
+        SIGNAL_PIPE_WR.store(-1, Ordering::Relaxed);
+        unsafe {
+            libc::close(self.0);
+            libc::close(self.1);
+        }
+    }
+}
 
 #[derive(Parser)]
 #[command(name = "recboot", version)]
@@ -159,7 +218,9 @@ fn run(cli: Cli) -> Result<ExitCode> {
             };
             let os = recboot::os::Os::of(root)?;
             if after_boot {
+                let wake = SignalWake::new();
                 let started = Instant::now();
+                let mut delay = POLL_MIN;
                 loop {
                     match loader::proven_boot(&efi, mount, &os.id)? {
                         Ok(_) => break,
@@ -172,7 +233,25 @@ fn run(cli: Cli) -> Result<ExitCode> {
                             });
                             return Ok(ExitCode::SUCCESS);
                         }
-                        Err(_) => std::thread::sleep(POLL),
+                        Err(_) => {
+                            let signalled = match &wake {
+                                Some(w) => w.wait(delay),
+                                None => {
+                                    std::thread::sleep(delay);
+                                    false
+                                }
+                            };
+                            if signalled {
+                                report(&Refresh {
+                                    schema_version: 1,
+                                    loader: "waited".into(),
+                                    firmware_entry: None,
+                                    notes: vec!["stopped for shutdown before the boot was proven".into()],
+                                });
+                                return Ok(ExitCode::SUCCESS);
+                            }
+                            delay = (delay * 2).min(POLL_MAX);
+                        }
                     }
                 }
             }

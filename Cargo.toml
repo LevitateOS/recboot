@@ -1,6 +1,6 @@
 [package]
 name = "recboot"
-version.workspace = true
+version = "0.3.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -13,6 +13,14 @@ path = "src/lib.rs"
 [[bin]]
 name = "recboot"
 path = "src/main.rs"
+
+[[bin]]
+name = "recinit-boot"
+path = "src/bin/recinit_boot.rs"
+
+[[bin]]
+name = "rec-power"
+path = "src/bin/rec_power.rs"
 
 [dependencies]
 anyhow = { workspace = true }
