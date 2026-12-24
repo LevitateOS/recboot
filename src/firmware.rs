@@ -255,17 +255,23 @@ pub fn ensure_entries(
         }
     }
     let partuuid = esp.partuuid.clone().unwrap_or_default();
-    let existing = entries(efi)?;
     let mut order = boot_order(efi)?;
     let original_order = order.clone();
-    // Every `Boot####` name on the machine counts as taken, also one whose
-    // entry does not decode (a vendor entry with an unterminated
-    // description, for example): a new entry must never take its number.
-    let used: Vec<u16> = efi
-        .names(GLOBAL_GUID)?
-        .iter()
-        .filter_map(|name| boot_number(name))
-        .collect();
+    // Single NVRAM scan: record every Boot#### number as taken (even if it does
+    // not decode) and keep its raw bytes + decoded option so nothing is re-read.
+    let mut used: Vec<u16> = Vec::new();
+    let mut raw_entries: std::collections::BTreeMap<u16, Vec<u8>> = std::collections::BTreeMap::new();
+    let mut existing: Vec<(u16, LoadOption)> = Vec::new();
+    for name in efi.names(GLOBAL_GUID)? {
+        let Some(number) = boot_number(&name) else { continue };
+        used.push(number);
+        if let Some(raw) = efi.read(&name, GLOBAL_GUID)? {
+            if let Some(option) = decode(&raw) {
+                existing.push((number, option));
+            }
+            raw_entries.insert(number, raw);
+        }
+    }
     let mine: Vec<(u16, bool)> = existing
         .iter()
         .filter(|(_, o)| o.partuuid.as_deref() == Some(partuuid.as_str()))
@@ -297,7 +303,7 @@ pub fn ensure_entries(
         };
         taken.push(number);
         let data = encode(esp, &wanted.efi_path(), &wanted.description)?;
-        if efi.read(&boot_name(number), GLOBAL_GUID)?.as_deref() != Some(&data[..]) {
+        if raw_entries.get(&number).map(Vec::as_slice) != Some(&data[..]) {
             efi.write(&boot_name(number), GLOBAL_GUID, Some(&data))?;
             changed = true;
         }

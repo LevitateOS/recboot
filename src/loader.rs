@@ -425,7 +425,11 @@ impl Layout {
         // byte-identical to a loader we shipped: it is left alone (no
         // `.previous` from it, no removal), while `EFI/<ID>/` is still
         // installed below.
-        let legacy_claimed = self.legacy_claimed_by_other(efi, esp)?;
+        let legacy_claimed = if legacy.is_some() {
+            self.legacy_claimed_by_other(efi, esp)?
+        } else {
+            false
+        };
         if legacy_claimed && legacy.is_some() {
             notes.push(format!(
                 "{} was left as it is: another system's firmware entry boots through it",

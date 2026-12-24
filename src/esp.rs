@@ -85,12 +85,8 @@ pub fn check(mount: &Path, level: Level, type_any: bool) -> Result<Checked> {
         ))
     })?;
     let device = fs::canonicalize(&mounted.source).unwrap_or_else(|_| PathBuf::from(&mounted.source));
-    let part_type = target_root::blkid_probe_tag(&device, "PART_ENTRY_TYPE")
-        .ok()
-        .flatten()
-        .map(|t| t.to_ascii_lowercase());
+    let (part_type, partuuid) = probe_partition_facts(&device);
     let (number, start_lba, size_lba) = sysfs_facts(&device);
-    let partuuid = target_root::partuuid(&device).ok().flatten();
     let partition = Partition {
         mount: path.clone(),
         device: device.clone(),
@@ -130,6 +126,44 @@ For firmware that boots a plain FAT partition, {} skips this check",
         }
     }
     Ok(Checked { partition, warnings })
+}
+
+/// Probe both `PART_ENTRY_TYPE` and `PARTUUID` in one `blkid -p -o export` call.
+fn probe_partition_facts(device: &Path) -> (Option<String>, Option<String>) {
+    let out = std::process::Command::new("blkid")
+        .args(["-c", "/dev/null", "-p", "-o", "export"])
+        .arg(device)
+        .output();
+    if let Ok(out) = out {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let mut part_type = None;
+            let mut partuuid = None;
+            for line in text.lines() {
+                if let Some(v) = line.strip_prefix("PART_ENTRY_TYPE=") {
+                    let v = v.trim().to_ascii_lowercase();
+                    if !v.is_empty() {
+                        part_type = Some(v);
+                    }
+                } else if let Some(v) = line.strip_prefix("PART_ENTRY_UUID=") {
+                    let v = v.trim().to_ascii_lowercase();
+                    if !v.is_empty() {
+                        partuuid = Some(v);
+                    }
+                }
+            }
+            if partuuid.is_none() {
+                partuuid = target_root::partuuid(device).ok().flatten();
+            }
+            return (part_type, partuuid);
+        }
+    }
+    let part_type = target_root::blkid_probe_tag(device, "PART_ENTRY_TYPE")
+        .ok()
+        .flatten()
+        .map(|t| t.to_ascii_lowercase());
+    let partuuid = target_root::partuuid(device).ok().flatten();
+    (part_type, partuuid)
 }
 
 /// The partition number, start and size (in logical blocks) from sysfs.

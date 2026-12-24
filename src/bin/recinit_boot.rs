@@ -14,6 +14,7 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const BLKROSET: libc::c_ulong = 0x125d;
@@ -207,12 +208,19 @@ fn parse_cmdline(cfg: &Config) -> Cmdline {
 }
 
 fn msg(text: &str) {
+    static KMSG: OnceLock<Mutex<Option<File>>> = OnceLock::new();
     let line = format!("initramfs: {text}\n");
-    if let Ok(mut f) = OpenOptions::new().write(true).open("/dev/kmsg") {
-        let _ = f.write_all(line.as_bytes());
-    } else {
-        let _ = std::io::stdout().write_all(line.as_bytes());
+    let cell = KMSG.get_or_init(|| {
+        Mutex::new(OpenOptions::new().write(true).open("/dev/kmsg").ok())
+    });
+    if let Ok(mut guard) = cell.lock() {
+        if let Some(f) = guard.as_mut() {
+            if f.write_all(line.as_bytes()).is_ok() {
+                return;
+            }
+        }
     }
+    let _ = std::io::stdout().write_all(line.as_bytes());
 }
 
 fn say(text: &str) {
@@ -358,6 +366,8 @@ struct DevInfo {
     partuuid: Option<String>,
     uuid: Option<String>,
     label: Option<String>,
+    fstype: Option<String>,
+    ext4_clean: bool,
 }
 
 fn format_guid_le(b: &[u8]) -> String {
@@ -470,11 +480,40 @@ fn probe_fs(dev_path: &str) -> (Option<String>, Option<String>, Option<String>, 
             && (max_mnt_count <= 0 || mnt_count < max_mnt_count as u16);
         return (Some(fstype.into()), uuid, label, clean);
     }
-    // Fallback: ask util-linux blkid for other filesystems (vfat, btrfs, xfs, etc.).
-    let fstype = blkid_value(dev_path, "TYPE");
-    let uuid = blkid_value(dev_path, "UUID").map(|s| s.to_ascii_lowercase());
-    let label = blkid_value(dev_path, "LABEL");
+    // Fallback: ask util-linux blkid once (-o export) for other filesystems.
+    let (fstype, uuid, label) = blkid_export(dev_path);
     (fstype, uuid, label, false)
+}
+
+fn blkid_export(dev_path: &str) -> (Option<String>, Option<String>, Option<String>) {
+    let Ok(out) = Command::new("/usr/sbin/blkid")
+        .args(["-c", "/dev/null", "-o", "export", dev_path])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return (None, None, None);
+    };
+    if !out.status.success() {
+        return (None, None, None);
+    }
+    let (mut fstype, mut uuid, mut label) = (None, None, None);
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        if let Some(v) = line.strip_prefix("TYPE=") {
+            if !v.is_empty() {
+                fstype = Some(v.to_string());
+            }
+        } else if let Some(v) = line.strip_prefix("UUID=") {
+            if !v.is_empty() {
+                uuid = Some(v.to_ascii_lowercase());
+            }
+        } else if let Some(v) = line.strip_prefix("LABEL=") {
+            if !v.is_empty() {
+                label = Some(v.to_string());
+            }
+        }
+    }
+    (fstype, uuid, label)
 }
 
 fn blkid_value(dev_path: &str, tag: &str) -> Option<String> {
@@ -491,7 +530,19 @@ fn blkid_value(dev_path: &str, tag: &str) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-fn scan_block_devices() -> Vec<DevInfo> {
+fn has_partitions(sys_dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(sys_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        if entry.path().join("partition").exists() {
+            return true;
+        }
+    }
+    false
+}
+
+fn scan_block_devices(need_fs: bool) -> Vec<DevInfo> {
     let mut devs = Vec::new();
     let mut gpt_cache: HashMap<String, HashMap<u32, String>> = HashMap::new();
     let Ok(entries) = fs::read_dir("/sys/class/block") else {
@@ -507,7 +558,8 @@ fn scan_block_devices() -> Vec<DevInfo> {
             continue;
         }
         let sys_dir = PathBuf::from("/sys/class/block").join(&name);
-        let dev_path = if let Ok(dm_name) = fs::read_to_string(sys_dir.join("dm/name")) {
+        let dm_name = fs::read_to_string(sys_dir.join("dm/name")).ok();
+        let dev_path = if let Some(dm_name) = dm_name {
             let trimmed = dm_name.trim();
             let mapper = format!("/dev/mapper/{trimmed}");
             if Path::new(&mapper).exists() {
@@ -522,11 +574,13 @@ fn scan_block_devices() -> Vec<DevInfo> {
             continue;
         }
 
-        // Skip whole disks that hold partitions when looking up partition tags,
-        // still probe dm-* and unpartitioned disks.
         let part_num = fs::read_to_string(sys_dir.join("partition"))
             .ok()
             .and_then(|s| s.trim().parse::<u32>().ok());
+        // Skip whole disks that hold partitions: avoids probing them or spawning blkid.
+        if part_num.is_none() && !sys_dir.join("dm/name").exists() && has_partitions(&sys_dir) {
+            continue;
+        }
         let partuuid = if let Some(pnum) = part_num {
             let parent = fs::canonicalize(&sys_dir)
                 .ok()
@@ -545,12 +599,18 @@ fn scan_block_devices() -> Vec<DevInfo> {
             None
         };
 
-        let (_fstype, uuid, label, _ext4_clean) = probe_fs(&dev_path);
+        let (fstype, uuid, label, ext4_clean) = if need_fs {
+            probe_fs(&dev_path)
+        } else {
+            (None, None, None, false)
+        };
         devs.push(DevInfo {
             path: dev_path,
             partuuid,
             uuid,
             label,
+            fstype,
+            ext4_clean,
         });
     }
     devs
@@ -608,10 +668,11 @@ fn find_device_native(
 }
 
 fn wait_for_tag(cfg: &Config, cmd: &Cmdline, spec: &str, err_msg: &str) -> (String, Vec<DevInfo>) {
+    let need_fs = !spec.starts_with("PARTUUID=");
     let deadline = Instant::now() + Duration::from_secs(cfg.media_deadline_secs);
     let mut backoff_ms = 10u64;
     loop {
-        let devs = scan_block_devices();
+        let devs = scan_block_devices(need_fs);
         if let Some(found) = find_device_native(cfg, cmd, spec, &devs, true) {
             return (found, devs);
         }
@@ -629,14 +690,10 @@ fn wait_for_tag(cfg: &Config, cmd: &Cmdline, spec: &str, err_msg: &str) -> (Stri
     }
 }
 
-fn ext4_is_clean(dev_path: &str) -> bool {
-    probe_fs(dev_path).3
-}
-
 /// Skip `e2fsck -p` when ext4 superblock is clean; otherwise run bounded
 /// `e2fsck -p` with timeout `secs` and return exit code (124 on timeout).
-fn check_ext4(dev_path: &str, secs: u64) -> i32 {
-    if ext4_is_clean(dev_path) {
+fn check_ext4_with_state(dev_path: &str, already_clean: bool, secs: u64) -> i32 {
+    if already_clean {
         return 0;
     }
     let mut child = match Command::new("/usr/sbin/e2fsck")
@@ -682,6 +739,12 @@ fn open_luks_key(dev: &str, name: &str, keyfile: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+#[derive(Default)]
+struct UnlockState {
+    opened_by: Option<String>,
+    refused: bool,
+}
+
 fn open_luks_prompt(cfg: &Config, dev: &str, name: &str, label: &str, initial_layout: &str) -> bool {
     let _ = fs::create_dir_all("/run/cryptsetup");
     let mut consoles = vec!["tty0".to_string()];
@@ -704,6 +767,7 @@ fn open_luks_prompt(cfg: &Config, dev: &str, name: &str, label: &str, initial_la
     let _ = fs::remove_dir_all("/run/unlock");
     let _ = fs::create_dir_all("/run/unlock");
 
+    let notify = Arc::new((Mutex::new(UnlockState::default()), Condvar::new()));
     let mut handles = Vec::new();
     for con in consoles.clone() {
         let dev = dev.to_string();
@@ -711,14 +775,20 @@ fn open_luks_prompt(cfg: &Config, dev: &str, name: &str, label: &str, initial_la
         let label = label.to_string();
         let main_c = main_con.clone();
         let init_layout = initial_layout.to_string();
+        let notify = Arc::clone(&notify);
         handles.push(std::thread::spawn(move || {
-            ask_passphrase(&con, &main_c, &dev, &name, &label, &init_layout);
+            ask_passphrase(&con, &main_c, &dev, &name, &label, &init_layout, &notify);
         }));
     }
 
-    while !Path::new("/run/unlock/opened").exists() && !Path::new("/run/unlock/refused").exists() {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let (lock, cvar) = &*notify;
+    let opened_by = {
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while guard.opened_by.is_none() && !guard.refused {
+            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        guard.opened_by.clone()
+    };
 
     // Kill any cryptsetup still waiting on the losing consoles.
     for con in &consoles {
@@ -730,9 +800,7 @@ fn open_luks_prompt(cfg: &Config, dev: &str, name: &str, label: &str, initial_la
             }
         }
     }
-    // Wait briefly for prompts to notice termination (avoid blocking forever on tty read).
-    if let Ok(opened) = fs::read_to_string("/run/unlock/opened") {
-        let winner = opened.trim();
+    if let Some(ref winner) = opened_by {
         for con in &consoles {
             if con != winner {
                 if let Ok(mut f) = OpenOptions::new().write(true).open(format!("/dev/{con}")) {
@@ -744,10 +812,25 @@ fn open_luks_prompt(cfg: &Config, dev: &str, name: &str, label: &str, initial_la
     if !saved_printk.is_empty() {
         let _ = fs::write("/proc/sys/kernel/printk", saved_printk);
     }
-    Path::new("/run/unlock/opened").exists()
+    opened_by.is_some()
 }
 
-fn ask_passphrase(con: &str, main_con: &str, dev: &str, name: &str, label: &str, initial_layout: &str) {
+fn ask_passphrase(
+    con: &str,
+    main_con: &str,
+    dev: &str,
+    name: &str,
+    label: &str,
+    initial_layout: &str,
+    notify: &Arc<(Mutex<UnlockState>, Condvar)>,
+) {
+    let is_done = || {
+        notify
+            .0
+            .lock()
+            .map(|g| g.opened_by.is_some() || g.refused)
+            .unwrap_or(true)
+    };
     let tty_path = format!("/dev/{con}");
     let Ok(mut tty_out) = OpenOptions::new().write(true).open(&tty_path) else {
         return;
@@ -763,7 +846,7 @@ fn ask_passphrase(con: &str, main_con: &str, dev: &str, name: &str, label: &str,
         "Nothing shows while you type; opening it takes a few seconds."
     );
     for try_no in 1..=6 {
-        if Path::new("/run/unlock/opened").exists() || Path::new("/run/unlock/refused").exists() {
+        if is_done() {
             return;
         }
         if con != "tty0" {
@@ -803,7 +886,10 @@ fn ask_passphrase(con: &str, main_con: &str, dev: &str, name: &str, label: &str,
         match rc {
             0 => {
                 let _ = writeln!(tty_out, "{label} is unlocked; the system starts.");
-                let _ = fs::write("/run/unlock/opened", format!("{con}\n"));
+                if let Ok(mut g) = notify.0.lock() {
+                    g.opened_by = Some(con.to_string());
+                    notify.1.notify_all();
+                }
                 return;
             }
             2 => {}
@@ -832,7 +918,10 @@ fn ask_passphrase(con: &str, main_con: &str, dev: &str, name: &str, label: &str,
         "{label} was not unlocked. Switch the computer off and on to try again."
     );
     if con == "tty0" || con == main_con {
-        let _ = fs::write("/run/unlock/refused", "\n");
+        if let Ok(mut g) = notify.0.lock() {
+            g.refused = true;
+            notify.1.notify_all();
+        }
     }
 }
 
@@ -1520,12 +1609,72 @@ fn canonical_dev(path: &str) -> String {
         .into_owned()
 }
 
+fn mount_early_vfs() {
+    let _ = mount_fs("proc", "/proc", "proc", 0, None);
+    let _ = mount_fs("sysfs", "/sys", "sysfs", 0, None);
+    // Skip devtmpfs mount if CONFIG_DEVTMPFS_MOUNT=y already mounted it.
+    if !Path::new("/dev/null").exists() {
+        let _ = mount_fs("devtmpfs", "/dev", "devtmpfs", 0, None);
+    }
+    if fs::metadata("/dev/console").is_ok_and(|m| m.file_type().is_char_device()) {
+        if let Ok(con) = OpenOptions::new().read(true).write(true).open("/dev/console") {
+            let fd = con.as_raw_fd();
+            unsafe {
+                libc::dup2(fd, 0);
+                libc::dup2(fd, 1);
+                libc::dup2(fd, 2);
+            }
+        }
+    }
+}
+
+fn delete_old_rootfs(dir: &Path, root_dev: u64) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.dev() != root_dev {
+            continue;
+        }
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            delete_old_rootfs(&path, root_dev);
+            let _ = fs::remove_dir(&path);
+        } else {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+fn native_switch_root(newroot: &str, init_path: &str) -> Result<(), std::io::Error> {
+    use std::os::unix::fs::MetadataExt;
+    let root_dev = fs::metadata("/")?.dev();
+    let newroot_dev = fs::metadata(newroot)?.dev();
+    if newroot_dev == root_dev {
+        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    delete_old_rootfs(Path::new("/"), root_dev);
+    std::env::set_current_dir(newroot)?;
+    mount_fs(".", "/", "", libc::MS_MOVE, None)?;
+    let c_dot = c".";
+    if unsafe { libc::chroot(c_dot.as_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    std::env::set_current_dir("/")?;
+    Err(Command::new(init_path).exec())
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("--version") {
         println!("recinit-boot {}", env!("CARGO_PKG_VERSION"));
         return;
     }
 
+    mount_early_vfs();
     let cfg = Config::from_env();
     msg(&cfg.boot_banner);
     let mut cmd = parse_cmdline(&cfg);
@@ -1604,7 +1753,7 @@ fn main() {
             std::thread::sleep(Duration::from_millis(backoff_ms));
             backoff_ms = (backoff_ms * 2).min(50);
         }
-        (cmd.root.clone(), scan_block_devices())
+        (cmd.root.clone(), scan_block_devices(false))
     } else {
         fail(
             &cfg,
@@ -1617,8 +1766,11 @@ fn main() {
     };
     msg(&format!("Root device: {dev}"));
 
-    // Unlock encrypted root if LUKS2.
-    let root_info = probe_fs(&dev);
+    // Unlock encrypted root if LUKS2 (reuse scan_block_devices probe when available).
+    let mut root_info = match devs.iter().find(|d| d.path == dev && d.fstype.is_some()) {
+        Some(d) => (d.fstype.clone(), d.uuid.clone(), d.label.clone(), d.ext4_clean),
+        None => probe_fs(&dev),
+    };
     if root_info.0.as_deref() == Some("crypto_LUKS") {
         let partuuid = devs
             .iter()
@@ -1638,21 +1790,20 @@ fn main() {
             );
         }
         dev = format!("/dev/mapper/{name}");
-        devs = scan_block_devices();
-        if cmd.root_fstype.is_empty() {
-            cmd.root_fstype = probe_fs(&dev).0.unwrap_or_default();
-        }
+        devs = scan_block_devices(false);
+        root_info = probe_fs(&dev);
     }
 
     if cmd.root_fstype.is_empty() {
-        cmd.root_fstype = probe_fs(&dev).0.unwrap_or_default();
+        cmd.root_fstype = root_info.0.clone().unwrap_or_default();
     }
-    if cmd.immutable && set_blk_ro(&dev, false).is_err() {
+    let root_clean = root_info.3;
+    if cmd.immutable && !root_clean && set_blk_ro(&dev, false).is_err() {
         fail(&cfg, &cmd, "Enabling unmounted root filesystem checks failed");
     }
     match cmd.root_fstype.as_str() {
         "ext2" | "ext3" | "ext4" => {
-            let rc = check_ext4(&dev, 60);
+            let rc = check_ext4_with_state(&dev, root_clean, 60);
             if !(0..=3).contains(&rc) {
                 fail(
                     &cfg,
@@ -1733,7 +1884,7 @@ fn main() {
         }
 
         let disk_key = format!("{}/usr/lib/recab/disk.key", cfg.newroot);
-        let state_info = probe_fs(&state_dev);
+        let mut state_info = probe_fs(&state_dev);
         if state_info.0.as_deref() == Some("crypto_LUKS") {
             let partuuid = devs
                 .iter()
@@ -1756,12 +1907,13 @@ fn main() {
                 }
             }
             state_dev = format!("/dev/mapper/{sname}");
+            state_info = probe_fs(&state_dev);
         }
 
-        if probe_fs(&state_dev).0.as_deref() != Some("ext4") {
+        if state_info.0.as_deref() != Some("ext4") {
             fail(&cfg, &cmd, "The /var partition is not ext4");
         }
-        let s_rc = check_ext4(&state_dev, 60);
+        let s_rc = check_ext4_with_state(&state_dev, state_info.3, 60);
         if !(0..=3).contains(&s_rc) {
             fail(&cfg, &cmd, "The /var partition needs a manual filesystem repair");
         }
@@ -1850,8 +2002,10 @@ fn main() {
                 other_dev = None;
             }
         }
+        let mut other_clean = false;
         if let Some(od) = other_dev.clone() {
-            if probe_fs(&od).0.as_deref() == Some("crypto_LUKS") {
+            let info = probe_fs(&od);
+            if info.0.as_deref() == Some("crypto_LUKS") {
                 let pu = devs
                     .iter()
                     .find(|d| d.path == od)
@@ -1861,20 +2015,24 @@ fn main() {
                     .to_ascii_lowercase();
                 let oname = format!("luks-{pu}");
                 if open_luks_key(&od, &oname, &disk_key) {
-                    other_dev = Some(format!("/dev/mapper/{oname}"));
+                    let mapped = format!("/dev/mapper/{oname}");
+                    other_clean = probe_fs(&mapped).3;
+                    other_dev = Some(mapped);
                 } else {
                     msg(&format!(
                         "WARNING: the other root {od} does not accept this root's disk key; not mounting it"
                     ));
                     other_dev = None;
                 }
+            } else {
+                other_clean = info.3;
             }
         }
         if let Some(od) = other_dev {
-            if set_blk_ro(&od, false).is_err() {
+            if !other_clean && set_blk_ro(&od, false).is_err() {
                 msg(&format!("WARNING: making the other root {od} writable failed"));
             }
-            let rc = check_ext4(&od, cfg.other_fsck_secs);
+            let rc = check_ext4_with_state(&od, other_clean, cfg.other_fsck_secs);
             if rc == 124 || rc == 137 {
                 msg(&format!(
                     "WARNING: checking the other root {od} took over {}s; not mounting it",
@@ -1928,6 +2086,8 @@ fn main() {
     }
 
     msg("Switching root...");
+    let err = native_switch_root(&cfg.newroot, &cfg.switch_root_init);
+    msg(&format!("WARNING: native switch_root failed ({err:?}); falling back to busybox"));
     let err = Command::new("/bin/busybox")
         .args(["switch_root", &cfg.newroot, &cfg.switch_root_init])
         .exec();

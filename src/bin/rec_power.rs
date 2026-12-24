@@ -123,7 +123,28 @@ fn main() {
         }
     }
 
-    let _ = std::fs::write("/run/rec-power.pid", format!("{}\n", std::process::id()));
+    let pid_fd = unsafe {
+        libc::open(
+            c"/run/rec-power.pid".as_ptr(),
+            libc::O_CREAT | libc::O_RDWR | libc::O_CLOEXEC,
+            0o644 as libc::mode_t,
+        )
+    };
+    if pid_fd >= 0 {
+        if unsafe { libc::flock(pid_fd, libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK) {
+                // Another shutdown is already in progress.
+                unsafe { libc::close(pid_fd) };
+                return;
+            }
+        } else {
+            let _ = unsafe { libc::ftruncate(pid_fd, 0) };
+            let _ = unsafe { libc::lseek(pid_fd, 0, libc::SEEK_SET) };
+            let line = format!("{}\n", std::process::id());
+            let _ = unsafe { libc::write(pid_fd, line.as_ptr().cast(), line.len()) };
+        }
+        // Keep pid_fd open so the flock holds for the entire shutdown.
+    }
     let _ = std::env::set_current_dir("/");
     let _ = Command::new("/sbin/openrc").arg("shutdown").status();
 

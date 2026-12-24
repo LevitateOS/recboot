@@ -29,9 +29,14 @@ extern "C" fn on_shutdown_signal(_sig: libc::c_int) {
     }
 }
 
-/// Self-pipe woken immediately on SIGTERM/SIGINT so `recboot refresh --after-boot`
-/// exits in <5 ms during shutdown instead of sleeping.
-struct SignalWake(RawFd, RawFd);
+/// Self-pipe woken immediately on SIGTERM/SIGINT (and optionally an inotify fd
+/// watching `/run/recab` for `started.json`) so `recboot refresh --after-boot`
+/// exits or resumes in <5 ms instead of sleeping.
+struct SignalWake {
+    read_fd: RawFd,
+    write_fd: RawFd,
+    inotify_fd: Option<RawFd>,
+}
 
 impl SignalWake {
     fn new() -> Option<Self> {
@@ -47,19 +52,57 @@ impl SignalWake {
             libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut());
             libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
         }
-        Some(Self(fds[0], fds[1]))
+        let inotify_fd = unsafe {
+            let fd = libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC);
+            if fd >= 0 {
+                let wd = libc::inotify_add_watch(
+                    fd,
+                    c"/run/recab".as_ptr(),
+                    libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE,
+                );
+                if wd >= 0 {
+                    Some(fd)
+                } else {
+                    libc::close(fd);
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        Some(Self {
+            read_fd: fds[0],
+            write_fd: fds[1],
+            inotify_fd,
+        })
     }
 
     /// Sleep up to `dur`, returning `true` immediately if a shutdown signal arrived.
+    /// Returns `false` on timeout or when `/run/recab` changed (caller re-checks immediately).
     fn wait(&self, dur: Duration) -> bool {
-        let mut pfd = libc::pollfd {
-            fd: self.0,
-            events: libc::POLLIN,
-            revents: 0,
-        };
+        let mut pfds = [
+            libc::pollfd {
+                fd: self.read_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: self.inotify_fd.unwrap_or(-1),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let nfds = if self.inotify_fd.is_some() { 2 } else { 1 };
         let ms = dur.as_millis().min(i32::MAX as u128) as libc::c_int;
-        let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
-        rc > 0 && (pfd.revents & libc::POLLIN != 0)
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, ms) };
+        if rc > 0 && (pfds[0].revents & libc::POLLIN != 0) {
+            return true;
+        }
+        if rc > 0 && nfds == 2 && (pfds[1].revents & libc::POLLIN != 0) {
+            let mut drain = [0u8; 512];
+            while unsafe { libc::read(pfds[1].fd, drain.as_mut_ptr().cast(), drain.len()) } > 0 {}
+        }
+        false
     }
 }
 
@@ -67,8 +110,11 @@ impl Drop for SignalWake {
     fn drop(&mut self) {
         SIGNAL_PIPE_WR.store(-1, Ordering::Relaxed);
         unsafe {
-            libc::close(self.0);
-            libc::close(self.1);
+            libc::close(self.read_fd);
+            libc::close(self.write_fd);
+            if let Some(fd) = self.inotify_fd {
+                libc::close(fd);
+            }
         }
     }
 }
