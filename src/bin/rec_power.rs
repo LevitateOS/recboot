@@ -4,6 +4,8 @@
 //! BusyBox `init`'s hardcoded 2 s dead sleep (`sleep(1)` + `sleep(1)`). Runs
 //! the exact `/sbin/openrc shutdown` teardown (stopping services, `killprocs`,
 //! `unmount-settings`, `mount-ro`), calls `sync()`, and invokes `reboot(2)`.
+//! As `shutdown` it takes that command's options and time instead
+//! ([`shutdown_args`]).
 
 use std::process::Command;
 
@@ -34,6 +36,40 @@ fn action_from_name(name: &str) -> Option<Action> {
     }
 }
 
+/// What `shutdown [-h|-P|-r] [now|+MINUTES] [message]` asks for: the action
+/// and the seconds until it. Anything else is refused, never ignored: a
+/// `shutdown -c` or a time of day must not stop the computer now.
+fn shutdown_args(args: impl Iterator<Item = String>) -> Result<(Action, u64), String> {
+    let mut action = Action::PowerOff;
+    let mut delay_secs = None;
+    for arg in args {
+        match arg.as_str() {
+            "-r" | "--reboot" => action = Action::Reboot,
+            "-h" | "-P" | "--poweroff" => action = Action::PowerOff,
+            _ if arg.starts_with('-') => {
+                return Err(format!(
+                    "{arg} is not supported; use -h or -P (power off) or -r (restart)"
+                ));
+            }
+            // After the time comes the message, which nobody is sent.
+            _ if delay_secs.is_some() => {}
+            "now" => delay_secs = Some(0),
+            time => {
+                delay_secs = time
+                    .strip_prefix('+')
+                    .and_then(|minutes| minutes.parse::<u32>().ok())
+                    .map(|minutes| u64::from(minutes) * 60);
+                if delay_secs.is_none() {
+                    return Err(format!(
+                        "the time {time} is not supported; use now or +MINUTES"
+                    ));
+                }
+            }
+        }
+    }
+    Ok((action, delay_secs.unwrap_or(0)))
+}
+
 fn main() {
     let mut args = std::env::args().peekable();
     let prog = args.next().unwrap_or_default();
@@ -41,6 +77,21 @@ fn main() {
     let mut force = false;
     let mut no_sync = false;
     let mut delay_secs: u64 = 0;
+
+    if prog.rsplit('/').next() == Some("shutdown")
+        && args.peek().is_none_or(|arg| arg != "--version")
+    {
+        match shutdown_args(args.by_ref()) {
+            Ok((asked, delay)) => {
+                action = Some(asked);
+                delay_secs = delay;
+            }
+            Err(message) => {
+                eprintln!("shutdown: {message}");
+                std::process::exit(2);
+            }
+        }
+    }
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -77,7 +128,9 @@ fn main() {
     }
 
     let Some(action) = action else {
-        eprintln!("rec-power: invoke as poweroff/reboot/halt or pass --poweroff/--reboot/--halt");
+        eprintln!(
+            "rec-power: invoke as poweroff/reboot/halt/shutdown or pass --poweroff/--reboot/--halt"
+        );
         std::process::exit(2);
     };
 
