@@ -666,8 +666,8 @@ fn is_ext(fstype: &str) -> bool {
 }
 
 /// `e2fsck -p` unless the superblock says `clean`.
-fn check_ext4(dev_path: &str, clean: bool, secs: u64) -> i32 {
-    if clean { 0 } else { e2fsck(dev_path, secs) }
+fn check_ext4(dev_path: &str, clean: bool, limit: Option<u64>) -> i32 {
+    if clean { 0 } else { e2fsck(dev_path, limit) }
 }
 
 /// The exit code of `child` (-1 for a signal), or `None` when it still runs
@@ -688,9 +688,13 @@ fn exit_within(child: &mut Child, limit: Duration) -> Option<i32> {
     }
 }
 
-/// `e2fsck -p`, its exit code. After `secs` seconds it is asked to stop, which
-/// lets it write what it repaired, and 5 seconds later killed: 124 or 137.
-fn e2fsck(dev_path: &str, secs: u64) -> i32 {
+/// A check without a limit that still runs after this long says so.
+const FSCK_NOTE_AFTER: Duration = Duration::from_secs(5);
+
+/// `e2fsck -p`, its exit code. After a `limit` of seconds it is asked to stop,
+/// which lets it write what it repaired, and 5 seconds later killed: 124 or
+/// 137. Without a limit (the root and /var) it runs to its end.
+fn e2fsck(dev_path: &str, limit: Option<u64>) -> i32 {
     let mut child = match Command::new("/usr/sbin/e2fsck")
         .args(["-p", dev_path])
         .stdin(Stdio::null())
@@ -701,6 +705,15 @@ fn e2fsck(dev_path: &str, secs: u64) -> i32 {
             msg(&format!("WARNING: e2fsck did not start: {err}"));
             return -1;
         }
+    };
+    let Some(secs) = limit else {
+        if let Some(code) = exit_within(&mut child, FSCK_NOTE_AFTER) {
+            return code;
+        }
+        say(&format!(
+            "Checking the filesystem of {dev_path}. This may take long: do not switch the computer off."
+        ));
+        return child.wait().map_or(-1, |status| status.code().unwrap_or(-1));
     };
     if let Some(code) = exit_within(&mut child, Duration::from_secs(secs)) {
         return code;
@@ -1847,7 +1860,7 @@ fn boot() -> ! {
         fail(&cfg, &cmd, "Enabling unmounted root filesystem checks failed");
     }
     let check_root = |clean: bool| {
-        let rc = check_ext4(&dev, clean, 60);
+        let rc = check_ext4(&dev, clean, None);
         if !(0..=3).contains(&rc) {
             fail(
                 &cfg,
@@ -1972,7 +1985,7 @@ fn boot() -> ! {
         if state_info.0.as_deref() != Some("ext4") {
             fail(&cfg, &cmd, "The /var partition is not ext4");
         }
-        let s_rc = check_ext4(&state_dev, state_info.3, 60);
+        let s_rc = check_ext4(&state_dev, state_info.3, None);
         if !(0..=3).contains(&s_rc) {
             fail(&cfg, &cmd, "The /var partition needs a manual filesystem repair");
         }
@@ -1980,7 +1993,7 @@ fn boot() -> ! {
         let mount_var = || mount_fs(&state_dev, &var_dst, "ext4", 0, None).is_ok();
         // A mount that fails although the superblock says clean gets the check.
         let mounted = mount_var()
-            || (state_info.3 && (0..=3).contains(&e2fsck(&state_dev, 60)) && mount_var());
+            || (state_info.3 && (0..=3).contains(&e2fsck(&state_dev, None)) && mount_var());
         if !mounted {
             fail(&cfg, &cmd, "Mounting the writable /var failed");
         }
@@ -2100,7 +2113,7 @@ fn boot() -> ! {
             if set_blk_ro(&od, false).is_err() {
                 msg(&format!("WARNING: making the other root {od} writable failed"));
             }
-            let rc = check_ext4(&od, other_clean, cfg.other_fsck_secs);
+            let rc = check_ext4(&od, other_clean, Some(cfg.other_fsck_secs));
             if rc == 124 || rc == 137 {
                 msg(&format!(
                     "WARNING: checking the other root {od} took over {}s; not mounting it",
@@ -2117,7 +2130,7 @@ fn boot() -> ! {
                 if fs::create_dir_all(&other_mnt).is_ok()
                     && (mount_other()
                         || (other_clean
-                            && (0..=3).contains(&e2fsck(&od, cfg.other_fsck_secs))
+                            && (0..=3).contains(&e2fsck(&od, Some(cfg.other_fsck_secs)))
                             && mount_other()))
                 {
                     msg(&format!("The other root {od} is unlocked at /run/recab/other."));
