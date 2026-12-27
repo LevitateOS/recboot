@@ -5,7 +5,8 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Everything on the EFI system partition that is not a boot entry: the loader, the fallback, the firmware boot entry and the ESP checks"
+description = "Looks after the boot loader on the EFI system partition; also the first program of the installed initramfs and the power commands of AcornOS"
+repository = "https://github.com/LevitateOS/recboot"
 
 [lib]
 path = "src/lib.rs"

@@ -156,6 +156,8 @@ struct Cmdline {
     settings_temporary: bool,
     keymap: Option<String>,
     sig_enforce_off: bool,
+    /// The kernel's own `sysctl.kernel.kexec_load_disabled=0` is given.
+    kexec_left_on: bool,
 }
 
 fn valid_keymap_name(name: &str) -> bool {
@@ -176,6 +178,7 @@ fn parse_cmdline(cfg: &Config) -> Cmdline {
         settings_temporary: false,
         keymap: None,
         sig_enforce_off: false,
+        kexec_left_on: false,
     };
     for param in raw.split_whitespace() {
         if let Some(v) = param.strip_prefix("root=") {
@@ -192,6 +195,8 @@ fn parse_cmdline(cfg: &Config) -> Cmdline {
             c.settings_temporary = true;
         } else if param == "module.sig_enforce=0" {
             c.sig_enforce_off = true;
+        } else if param == "sysctl.kernel.kexec_load_disabled=0" {
+            c.kexec_left_on = true;
         } else if let Some(v) = param.strip_prefix("recinit.keymap=") {
             if valid_keymap_name(v) {
                 c.keymap = Some(v.to_string());
@@ -755,6 +760,11 @@ struct UnlockState {
     /// The console the right passphrase was typed on.
     opened_by: Option<String>,
     refused: bool,
+    /// A console stopped asking without the right passphrase: its tries are
+    /// used up, or its input ended.
+    gave_up: bool,
+    /// cryptsetup did not start, or failed for another reason.
+    fault: bool,
     /// The consoles that still ask.
     asking: usize,
     /// Their running cryptsetups.
@@ -798,8 +808,9 @@ impl Unlock {
 /// Ask for the passphrase on the screen and on every console the kernel
 /// command line names, all at once. The first right answer counts. It fails
 /// when the tries of the screen or of the main console are used up, or when no
-/// console takes input.
-fn open_luks_prompt(cfg: &Config, dev: &str, name: &str, label: &str, initial_layout: &str) -> bool {
+/// console takes input. `Err(true)`: the passphrase was not given (the tries
+/// are used up, or the input ended) on a container that can be read.
+fn open_luks_prompt(cfg: &Config, dev: &str, name: &str, label: &str, initial_layout: &str) -> Result<(), bool> {
     let _ = fs::create_dir_all("/run/cryptsetup");
     let mut consoles = vec!["tty0".to_string()];
     let mut main_con = String::new();
@@ -841,12 +852,12 @@ fn open_luks_prompt(cfg: &Config, dev: &str, name: &str, label: &str, initial_la
     unlock.wait_until(Duration::from_secs(u32::MAX.into()), |state| state.decided() || state.asking == 0);
 
     // End the consoles that still wait: cryptsetup turns their echo back on.
-    let opened_by = {
+    let (opened_by, gave_up) = {
         let state = unlock.lock();
         for pid in &state.children {
             unsafe { libc::kill(*pid, libc::SIGTERM) };
         }
-        state.opened_by.clone()
+        (state.opened_by.clone(), state.gave_up && !state.fault)
     };
     unlock.wait_until(Duration::from_secs(2), |state| state.asking == 0);
     if let Some(winner) = &opened_by {
@@ -859,7 +870,15 @@ fn open_luks_prompt(cfg: &Config, dev: &str, name: &str, label: &str, initial_la
     if !saved_printk.is_empty() {
         let _ = fs::write("/proc/sys/kernel/printk", saved_printk);
     }
-    opened_by.is_some()
+    if opened_by.is_some() {
+        return Ok(());
+    }
+    // cryptsetup also exits 1 on a header it cannot read: that is a fault.
+    Err(gave_up
+        && Command::new("/usr/sbin/cryptsetup")
+            .args(["isLuks", dev])
+            .status()
+            .is_ok_and(|s| s.success()))
 }
 
 /// Never as process 1's controlling terminal: cryptsetup would then read every
@@ -926,6 +945,7 @@ fn ask_passphrase(
                 }
                 Err(err) => {
                     let _ = writeln!(tty, "cryptsetup did not start: {err}");
+                    state.fault = true;
                     return;
                 }
             }
@@ -946,8 +966,13 @@ fn ask_passphrase(
         }
         match rc {
             2 => {}
-            1 => return, // nothing can be read here: no such serial port
+            // Nothing can be read here: no such serial port, or the input ended.
+            1 => {
+                unlock.change(|state| state.gave_up = true);
+                return;
+            }
             _ => {
+                unlock.change(|state| state.fault = true);
                 let _ = writeln!(tty, "cryptsetup could not open {dev} (exit {rc}).");
                 break;
             }
@@ -959,13 +984,13 @@ fn ask_passphrase(
             }
         }
     }
-    let _ = writeln!(
-        tty,
-        "{label} was not unlocked. Switch the computer off and on to try again."
-    );
-    if con == "tty0" || con == main_con {
-        unlock.change(|state| state.refused = true);
-    }
+    let _ = writeln!(tty, "{label} was not unlocked.");
+    unlock.change(|state| {
+        state.gave_up = true;
+        if con == "tty0" || con == main_con {
+            state.refused = true;
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -1322,16 +1347,38 @@ fn is_hash_link_name(name: &str) -> bool {
         && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// Take the overlay's mark off a folder of the upper: a folder made again
+/// after the root's was removed carries it and hides the root's own.
+fn clear_opaque(dir: &Path) -> std::io::Result<()> {
+    let path = CString::new(dir.as_os_str().as_bytes())?;
+    if unsafe { libc::lremovexattr(path.as_ptr(), c"trusted.overlay.opaque".as_ptr()) } != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ENODATA) {
+            return Err(err);
+        }
+    }
+    Ok(())
+}
+
 fn remove_hash_links(ctx: &SettingsCtx<'_>, rel: &str) -> Result<(), String> {
+    // AcornOS keeps the trust store in one folder with a person's own files.
+    let ssl_certs = rel == recinit::installed::SSL_CERTS;
     let dir = ctx.upper.join(rel);
     let Ok(meta) = fs::symlink_metadata(&dir) else {
         return Ok(());
     };
     if !meta.is_dir() || meta.file_type().is_symlink() {
+        // A link or a whiteout here hides the root's whole folder.
+        if ssl_certs {
+            remove_generated(ctx, rel)?;
+        }
         return Ok(());
     }
     if !inside_upper(&ctx.upper, &format!("{rel}/x")) {
         return Ok(());
+    }
+    if ssl_certs {
+        clear_opaque(&dir).map_err(|_| format!("making the root's /etc/{rel} show failed"))?;
     }
     let mut count = 0u32;
     let Ok(entries) = fs::read_dir(&dir) else {
@@ -1340,7 +1387,10 @@ fn remove_hash_links(ctx: &SettingsCtx<'_>, rel: &str) -> Result<(), String> {
     for entry in entries.flatten() {
         let fname = entry.file_name();
         let name = fname.to_string_lossy();
-        if !is_hash_link_name(&name) {
+        let named_certificate = ssl_certs
+            && name.ends_with(".pem")
+            && (name.starts_with("ca-cert-") || name.starts_with("ca-local-"));
+        if !is_hash_link_name(&name) && !named_certificate {
             continue;
         }
         let path = entry.path();
@@ -1356,7 +1406,7 @@ fn remove_hash_links(ctx: &SettingsCtx<'_>, rel: &str) -> Result<(), String> {
     }
     if count > 0 {
         msg(&format!(
-            "Removed {count} trust store hash links from /etc/{rel} in the stored settings; they come from the root."
+            "Removed {count} trust store links from /etc/{rel} in the stored settings; they come from the root."
         ));
     }
     Ok(())
@@ -1831,18 +1881,18 @@ fn boot() -> ! {
         }
     }
 
-    // Enforce signed kernel modules and disable kexec unless explicitly off.
+    // Enforce signed kernel modules and disable kexec, each unless the start
+    // options say otherwise.
     if cmd.sig_enforce_off {
         msg("Module signature checks are off (module.sig_enforce=0 on the command line).");
-    } else {
-        if fs::write("/sys/module/module/parameters/sig_enforce", "1\n").is_err() {
-            msg("WARNING: could not turn on module signature checks: unsigned kernel modules will load.");
-        }
-        if Path::new("/proc/sys/kernel/kexec_load_disabled").exists()
-            && fs::write("/proc/sys/kernel/kexec_load_disabled", "1\n").is_err()
-        {
-            msg("WARNING: could not turn off kexec: root can start another kernel without a reboot.");
-        }
+    } else if fs::write("/sys/module/module/parameters/sig_enforce", "1\n").is_err() {
+        say("WARNING: could not turn on module signature checks: unsigned kernel modules will load.");
+    }
+    if !cmd.kexec_left_on
+        && Path::new("/proc/sys/kernel/kexec_load_disabled").exists()
+        && fs::write("/proc/sys/kernel/kexec_load_disabled", "1\n").is_err()
+    {
+        say("WARNING: could not turn off kexec: root can start another kernel without a reboot.");
     }
 
     // Load storage & filesystem modules via direct finit_module(2).
@@ -1904,7 +1954,14 @@ fn boot() -> ! {
             .unwrap_or_default()
             .to_ascii_lowercase();
         let name = format!("luks-{partuuid}");
-        if !open_luks_prompt(&cfg, &dev, &name, "The root partition", &layout) {
+        if let Err(not_given) = open_luks_prompt(&cfg, &dev, &name, "The root partition", &layout) {
+            if not_given {
+                // No shell for someone who does not know the passphrase.
+                say(&format!(
+                    "ERROR: The root partition was not unlocked: restarting. From the live medium, 'cryptsetup open {dev} root' accepts the passphrase or the recovery key."
+                ));
+                stop_here(true);
+            }
             fail(
                 &cfg,
                 &cmd,
@@ -2034,7 +2091,14 @@ fn boot() -> ! {
             let sname = format!("luks-{partuuid}");
             if !open_luks_key(&state_dev, &sname, &disk_key) {
                 say("The /var partition does not accept this root's disk key; type the passphrase.");
-                if !open_luks_prompt(&cfg, &state_dev, &sname, "The /var partition", &layout) {
+                if let Err(not_given) = open_luks_prompt(&cfg, &state_dev, &sname, "The /var partition", &layout) {
+                    if not_given {
+                        // No shell for someone who does not know the passphrase.
+                        say(&format!(
+                            "ERROR: The /var partition was not unlocked: restarting. From the live medium, 'cryptsetup open {state_dev} var' accepts the passphrase or the recovery key."
+                        ));
+                        stop_here(true);
+                    }
                     fail(
                         &cfg,
                         &cmd,

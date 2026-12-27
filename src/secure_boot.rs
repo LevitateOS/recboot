@@ -1,4 +1,4 @@
-//! The machine's Secure Boot state, for `recboot status` (design 12, phase 2).
+//! The machine's Secure Boot state, for `recboot status`.
 //!
 //! Three facts, each read-only:
 //!

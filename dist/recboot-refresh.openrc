@@ -10,8 +10,8 @@ command="/sbin/openrc-run"
 command_args="/etc/init.d/recboot-refresh run_refresh"
 command_background=true
 pidfile="/run/recboot-refresh.pid"
-output_log="/dev/kmsg"
-error_log="/dev/kmsg"
+output_logger="logger -t recboot -p daemon.info"
+error_logger="logger -t recboot -p daemon.warning"
 extra_commands="run_refresh"
 
 run_refresh() {
@@ -33,4 +33,5 @@ run_refresh() {
 depend() {
     # sysfs mounts efivarfs; recab-started makes a proven root the default.
     after sysfs recab-started
+    use logger
 }

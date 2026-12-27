@@ -6,7 +6,7 @@
 //! proven boot. Entries stay with their writers: recab writes the A/B entries,
 //! recupdate the mutable ones. Both link this library.
 //!
-//! It is a base tool of both OSes, so every update brings the newest copy to
+//! It is a base tool of LevitateOS, EmberOS and AcornOS, so every update brings the newest copy to
 //! every installed system, in both install modes.
 
 pub mod error;

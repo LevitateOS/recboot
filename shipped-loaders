@@ -1,4 +1,4 @@
-# The boot loaders LevitateOS and AcornOS have shipped, one per line:
+# The boot loaders LevitateOS, EmberOS and AcornOS have shipped, one per line:
 #   <sha256> <os-release ID> <release> <file> <version>
 # recboot counts a loader file on the ESP as its own when its SHA-256 is here
 # for the running OS (or it is the current or .previous loader in EFI/<ID>/).
