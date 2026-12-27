@@ -82,7 +82,7 @@ impl Mok {
         match self {
             Mok::Enrolled => "enrolled: the firmware trusts this OS's Secure Boot key",
             Mok::NotEnrolled => "not enrolled: enroll it through MokManager before turning Secure Boot on",
-            Mok::NoKey => "no key: no enroll-<ID>-key.cer is staged on the ESP",
+            Mok::NoKey => "no key: this release is not signed, so there is no key to enroll",
             Mok::Unknown => "unknown: the firmware's MOK list cannot be read here",
         }
     }

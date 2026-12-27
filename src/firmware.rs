@@ -59,6 +59,18 @@ fn guid_text(b: &[u8]) -> String {
     )
 }
 
+/// Why no firmware entry can name the partition `esp`, when none can.
+pub fn cannot_name(esp: &Partition) -> Option<String> {
+    // blkid gives a partition of an MBR disk an id that is no GUID.
+    let guid = esp.partuuid.as_deref().is_some_and(|p| guid_bytes(p).is_ok());
+    (!guid || esp.number.is_none() || esp.start_lba.is_none() || esp.size_lba.is_none()).then(|| {
+        format!(
+            "'{}' is not a GPT partition sysfs describes (an MBR disk, for example), and a firmware entry can only name a GPT partition",
+            esp.device.display()
+        )
+    })
+}
+
 /// The load option for `file` (a path below the ESP, `\` separated) on the
 /// partition `esp`.
 pub fn encode(esp: &Partition, file: &str, description: &str) -> Result<Vec<u8>> {
@@ -213,8 +225,7 @@ pub fn entries(efi: &Efi) -> Result<Vec<(u16, LoadOption)>> {
 ///
 /// - Each wanted file must be on the ESP as a systemd-boot (checked here):
 ///   otherwise nothing is written and `BootOrder` is not touched.
-/// - An existing entry of ours (`is_ours` decides by its file path; the
-///   caller also counts a 1.0 `\EFI\systemd\…` loader that is ours) on this
+/// - An existing entry of ours (`is_ours` decides by its file path) on this
 ///   ESP's PARTUUID keeps its number and place and is rewritten; further
 ///   matches are removed. A file path ending in `.previous` matches the
 ///   previous entry, anything else the main one. Without a match the lowest
@@ -236,11 +247,8 @@ pub fn ensure_entries(
     }
     // A firmware entry names a GPT partition; an ESP on an MBR disk (type
     // 0xef) is started through the fallback loader instead.
-    if esp.partuuid.is_none() || esp.number.is_none() || esp.start_lba.is_none() || esp.size_lba.is_none() {
-        return Ok(EntryState::CannotWrite(format!(
-            "'{}' is not a GPT partition sysfs describes (an MBR disk, for example), and a firmware entry can only name a GPT partition",
-            esp.device.display()
-        )));
+    if let Some(why) = cannot_name(esp) {
+        return Ok(EntryState::CannotWrite(why));
     }
     for wanted in std::iter::once(wanted_main).chain(wanted_previous) {
         let path = esp.mount.join(&wanted.file);

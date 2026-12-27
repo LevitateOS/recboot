@@ -50,12 +50,15 @@ readers ignore fields they do not know).
 `refresh` compares the booted root's `usr/lib/systemd/boot/efi/systemd-boot<arch>.efi`
 with the ESP's: a newer one replaces it (the old one becomes `.previous`, the
 fallback follows when it is ours), the first run moves recab 1.0's
-`EFI/systemd/` loader into `EFI/<ID>/` and removes the old copy, and the
+`EFI/systemd/` loader into `EFI/<ID>/` and removes the old copy (one that a
+firmware entry names stays, and so does that entry), and the
 firmware entries are written again. It never downgrades. With
 `--after-boot` it first waits (looking again at least every 2 seconds, for at most 30 minutes)
 until the entry this boot started from is the boot default: a loader is only
 replaced after a proven boot; when that never happens it changes nothing
-(`loader: waited`). It also rewrites a mutable 1.0 system's ESP fstab line
+(`loader: waited`), and it says so at once when this boot started no entry of
+this OS. When the ESP's loader is damaged it is replaced and `.previous` is
+kept; a damaged `.previous` gets no firmware entry. It also rewrites a mutable 1.0 system's ESP fstab line
 (`fmask=0022,dmask=0022`) to `umask=0077` once.
 
 The `recboot-refresh` service (`dist/recboot-refresh.service` for systemd,
@@ -100,6 +103,7 @@ This builds all three programs. The systems carry them as static programs (`--ta
 | `src/loader.rs` | the loader layout, ownership, install, refresh, the private ESP |
 | `src/pe.rs` | reading systemd-boot's version from its `.sdmagic` section |
 | `src/secure_boot.rs` | the Secure Boot state: firmware mode, the MOK list check, the lockdown level |
+| `src/error.rs` | the two errors told apart: a refusal, and firmware variables that cannot be written |
 | `src/os.rs` | the os-release `ID` and `NAME` |
 | `src/main.rs` | the CLI |
 | `src/bin/recinit_boot.rs` | `recinit-boot` |

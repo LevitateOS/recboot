@@ -13,8 +13,8 @@
 //! Exception: recab 1.0's `EFI/systemd/systemd-boot<arch>.efi` counts as
 //! ours by hash only when the ESP also holds our own boot entries
 //! (`loader/entries/<id>-*.conf`). A byte-identical Fedora systemd-boot on
-//! a shared ESP (the same build) is foreign: it is left alone, and a
-//! firmware entry pointing at it is not ours.
+//! a shared ESP (the same build) is foreign: it is left alone. A firmware
+//! entry naming that path is never ours.
 //!
 //! Install (`recab init`): the root's loader into `EFI/<ID>/` whatever is
 //! there, the fallback only when absent or ours (`--take-fallback` moves a
@@ -211,21 +211,14 @@ impl Layout {
 
     /// A firmware entry's file path (`\EFI\...`) is one of ours: our loader
     /// or its `.previous` in `\EFI\<ID>\` (any other file there is someone
-    /// else's), or recab 1.0's `\EFI\systemd\systemd-boot*.efi` while
-    /// that file is ours (which needs our own entries on the ESP, so a
-    /// byte-identical Fedora loader on a shared ESP does not match).
+    /// else's). recab 1.0 wrote no firmware entries, so an entry naming its
+    /// `\EFI\systemd\` path belongs to another system.
     pub fn is_ours_entry_file(&self, file: &str) -> bool {
         let lower = crate::firmware::esp_relative(file).to_ascii_lowercase();
         // FAT ignores case, so the comparison does too.
-        if [self.loader_rel(), self.previous_rel()]
+        [self.loader_rel(), self.previous_rel()]
             .iter()
             .any(|rel| lower.eq_ignore_ascii_case(rel))
-        {
-            return true;
-        }
-        lower.starts_with("efi/systemd/systemd-boot")
-            && lower.ends_with(".efi")
-            && matches!(self.legacy_is_ours(), Ok(true))
     }
 
     /// recab 1.0's copy (`EFI/systemd/systemd-boot<arch>.efi`) is ours when
@@ -399,15 +392,18 @@ impl Layout {
     }
 
     /// Refresh the loader from `root` after a proven boot:
-    /// 1. room on the ESP for twice what may be written, else refuse;
+    /// 1. when a loader or the fallback will be written: room on the ESP for
+    ///    twice what may be written, else refuse;
     /// 2. first run on this ESP (no `EFI/<ID>/` loader): recab 1.0's copy,
     ///    when ours and no other system's firmware entry names it, becomes
     ///    `.previous`, and the root's loader is installed
     ///    whatever its version;
     /// 3. else the root's loader replaces the ESP's only when strictly newer
-    ///    (a rollback never downgrades), the old one becoming `.previous`;
+    ///    (a rollback never downgrades), the old one becoming `.previous`; an
+    ///    ESP loader that is no systemd-boot is replaced and `.previous` kept;
     /// 4. the fallback follows when it is ours;
-    /// 5. the firmware entries (main, and previous while `.previous` exists);
+    /// 5. the firmware entries (main, and previous while `.previous` is a
+    ///    systemd-boot);
     /// 6. recab 1.0's copy is removed when ours, no firmware entry names
     ///    it, and no entry needs it.
     pub fn refresh(&self, root: &Path, efi: &Efi, esp: &Partition) -> Result<Refreshed> {
@@ -415,16 +411,27 @@ impl Layout {
         let new = fs::read(&source).with_context(|| format!("reading '{}'", source.display()))?;
         let new_version = crate::pe::loader_version(&new)
             .ok_or_else(|| refused(format!("'{}' is not a systemd-boot (no .sdmagic section)", source.display())))?;
-        let free = crate::esp::free_bytes(&self.esp)?;
-        let needed = 2 * 3 * new.len() as u64;
-        if free < needed {
-            return Err(refused(format!(
-                "the ESP at '{}' has {free} bytes free, and refreshing the loader needs {needed}; nothing was changed. Remove old files from the ESP",
-                self.esp.display()
-            )));
+        let current = self.read(&self.loader_rel())?;
+        let old_version = current.as_deref().and_then(crate::pe::loader_version);
+        let newer = old_version
+            .as_deref()
+            .is_none_or(|v| crate::pe::compare_versions(&new_version, v) == std::cmp::Ordering::Greater);
+        let fallback = self.fallback_rel();
+        // Judged before anything is written: a fallback with the bytes of a
+        // damaged loader is ours only while that loader is there.
+        let fallback_owner = self.owner(&fallback)?;
+        // A newer loader is written, or else at most the fallback alone.
+        if newer || (fallback_owner != Owner::Foreign && self.read(&fallback)? != current) {
+            let free = crate::esp::free_bytes(&self.esp)?;
+            let needed = 2 * 3 * new.len() as u64;
+            if free < needed {
+                return Err(refused(format!(
+                    "the ESP at '{}' has {free} bytes free, and refreshing the loader needs {needed}; nothing was changed. Remove old files from the ESP",
+                    self.esp.display()
+                )));
+            }
         }
         let mut notes = Vec::new();
-        let current = self.read(&self.loader_rel())?;
         let legacy = self.read(&self.legacy_rel())?;
         // Another OS's firmware entry boots through a legacy copy that is
         // byte-identical to a loader we shipped: it is left alone (no
@@ -451,29 +458,28 @@ impl Layout {
                 notes.push(format!("installed systemd-boot {new_version} as {}", self.loader_rel()));
                 LoaderResult::Migrated
             }
-            Some(old) => {
-                let old_version = crate::pe::loader_version(old);
-                let newer = match &old_version {
-                    Some(v) => crate::pe::compare_versions(&new_version, v) == std::cmp::Ordering::Greater,
-                    None => true,
-                };
-                if newer {
+            Some(old) if newer => {
+                // A damaged loader does not replace the spare copy.
+                if let Some(old_version) = &old_version {
                     self.write(&self.previous_rel(), old)?;
                     self.write(&self.loader_rel(), &new)?;
                     notes.push(format!(
-                        "updated systemd-boot {} to {new_version}; the old one is {}",
-                        old_version.as_deref().unwrap_or("(unknown version)"),
+                        "updated systemd-boot {old_version} to {new_version}; the old one is {}",
                         self.previous_rel()
                     ));
-                    LoaderResult::Updated
                 } else {
-                    LoaderResult::Current
+                    self.write(&self.loader_rel(), &new)?;
+                    notes.push(format!(
+                        "{} was damaged (not a systemd-boot); systemd-boot {new_version} was written there",
+                        self.loader_rel()
+                    ));
                 }
+                LoaderResult::Updated
             }
+            Some(_) => LoaderResult::Current,
         };
-        let fallback = self.fallback_rel();
         if loader != LoaderResult::Current || self.read(&fallback)?.as_deref() != Some(&new[..]) {
-            match self.owner(&fallback)? {
+            match fallback_owner {
                 Owner::Ours | Owner::Absent => {
                     let installed = self.read(&self.loader_rel())?.context("the loader vanished")?;
                     if self.read(&fallback)?.as_deref() != Some(&installed[..]) {
@@ -483,6 +489,10 @@ impl Layout {
                 }
                 Owner::Foreign => {}
             }
+        }
+        let previous = self.previous_rel();
+        if self.read(&previous)?.is_some() && self.version(&previous)?.is_none() {
+            notes.push(format!("{previous} is damaged (not a systemd-boot), so it gets no firmware entry"));
         }
         let firmware = self.firmware(efi, esp, true)?;
         if let EntryState::CannotWrite(why) = &firmware {
@@ -498,14 +508,14 @@ impl Layout {
         })
     }
 
-    /// The firmware entries for the loader (and its `.previous` while it
-    /// exists). `first`: put them first in `BootOrder`.
+    /// The firmware entries for the loader (and its `.previous` while that
+    /// is a systemd-boot). `first`: put them first in `BootOrder`.
     pub fn firmware(&self, efi: &Efi, esp: &Partition, first: bool) -> Result<EntryState> {
         let main = Wanted {
             file: self.loader_rel(),
             description: self.os.name.clone(),
         };
-        let previous = target_root::exists(&self.path(&self.previous_rel()))?.then(|| Wanted {
+        let previous = self.version(&self.previous_rel())?.map(|_| Wanted {
             file: self.previous_rel(),
             description: format!("{} (previous boot loader)", self.os.name),
         });
@@ -575,19 +585,28 @@ pub fn private_esp_fstab(root: &Path) -> Result<Option<String>> {
     )))
 }
 
+/// What [`proven_boot`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Proof {
+    Proven,
+    /// The boot default may still be set during this boot: the reason.
+    NotYet(String),
+    /// What started this boot does not change any more: the reason.
+    Never(String),
+}
+
 /// The boot was proven: systemd-boot started an entry of this OS (`id`)
 /// that is the boot default (`LoaderEntryDefault`, else loader.conf's
 /// `default`). A shipped-settings entry is never the default, so a
-/// recovery boot never counts. `Ok(None)` when it cannot be told (no
-/// `LoaderEntrySelected`): the reason.
-pub fn proven_boot(efi: &Efi, esp: &Path, id: &str) -> Result<std::result::Result<String, String>> {
+/// recovery boot never counts.
+pub fn proven_boot(efi: &Efi, esp: &Path, id: &str) -> Result<Proof> {
     use crate::vars::LoaderVar;
     let stem = |s: &str| {
         let s = s.trim().to_ascii_lowercase();
         s.strip_suffix(".conf").map(str::to_string).unwrap_or(s)
     };
     let Some(selected) = efi.loader_get(LoaderVar::Selected)? else {
-        return Ok(Err("systemd-boot did not say which entry it started (LoaderEntrySelected is unset)".into()));
+        return Ok(Proof::Never("systemd-boot did not say which entry it started (LoaderEntrySelected is unset)".into()));
     };
     let conf = target_root::read_optional(&esp.join("loader/loader.conf"))?.and_then(|text| {
         text.lines()
@@ -601,11 +620,11 @@ pub fn proven_boot(efi: &Efi, esp: &Path, id: &str) -> Result<std::result::Resul
     let s = stem(&selected);
     let ours = s == id || s.starts_with(&format!("{id}-"));
     if !ours {
-        return Ok(Err(format!("this boot started '{selected}', which is not {id}'s")));
+        return Ok(Proof::Never(format!("this boot started '{selected}', which is not {id}'s")));
     }
     match default {
-        Some(d) if stem(&d) == s => Ok(Ok(selected)),
-        Some(d) => Ok(Err(format!("this boot started '{selected}', but the boot default is '{d}'"))),
-        None => Ok(Err("no boot default is set".into())),
+        Some(d) if stem(&d) == s => Ok(Proof::Proven),
+        Some(d) => Ok(Proof::NotYet(format!("this boot started '{selected}', but the boot default is '{d}'"))),
+        None => Ok(Proof::NotYet("no boot default is set".into())),
     }
 }

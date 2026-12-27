@@ -966,6 +966,8 @@ fn ask_passphrase(
         }
         match rc {
             2 => {}
+            // On the screen an ended input (Ctrl-D) is one try.
+            1 if con == "tty0" => {}
             // Nothing can be read here: no such serial port, or the input ended.
             1 => {
                 unlock.change(|state| state.gave_up = true);
@@ -1005,13 +1007,9 @@ fn leave_root(cfg: &Config, dev: &str, fstype: &str, root_flags: &str) {
         }
         if tries == 3 {
             msg(&format!("WARNING: {dev} stays in use; detaching it read-only"));
-            let opts = if root_flags.is_empty() {
-                "remount,ro".to_string()
-            } else {
-                format!("{root_flags},remount,ro")
-            };
-            let (flags, data) = parse_mount_flags(&opts);
-            if mount_fs(dev, &cfg.newroot, fstype, flags | libc::MS_REMOUNT | libc::MS_RDONLY, Some(&data)).is_err() {
+            let (flags, data) = parse_mount_flags(root_flags);
+            let data_opt = (!data.is_empty()).then_some(data.as_str());
+            if mount_fs(dev, &cfg.newroot, fstype, flags | libc::MS_REMOUNT | libc::MS_RDONLY, data_opt).is_err() {
                 msg(&format!("WARNING: making {dev} read-only failed"));
             }
             if unsafe { libc::umount2(c_newroot.as_ptr(), libc::MNT_DETACH) } != 0 {

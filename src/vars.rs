@@ -203,12 +203,6 @@ impl Efi {
         let data = value.map(utf16_bytes);
         self.write(var.name(), LOADER_GUID, data.as_deref())
     }
-
-    /// The firmware's Secure Boot state: `Some(true)` when on, `None` when
-    /// it cannot be read.
-    pub fn secure_boot(&self) -> Option<bool> {
-        self.read("SecureBoot", GLOBAL_GUID).ok().flatten().map(|d| d.first() == Some(&1))
-    }
 }
 
 /// A NUL-terminated UTF-16LE string, up to its NUL.

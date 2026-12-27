@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use recboot::esp::{self, Level};
-use recboot::loader::{self, Layout};
+use recboot::loader::{self, Layout, Proof};
 use recboot::vars::Efi;
 
 /// Exponential backoff bounds for `refresh --after-boot` (starts at 200 ms,
@@ -269,17 +269,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
                 let mut delay = POLL_MIN;
                 loop {
                     match loader::proven_boot(&efi, mount, &os.id)? {
-                        Ok(_) => break,
-                        Err(why) if started.elapsed() >= WAIT || why.contains("LoaderEntrySelected") => {
-                            report(&Refresh {
-                                schema_version: 1,
-                                loader: "waited".into(),
-                                firmware_entry: None,
-                                notes: vec![format!("this boot is not proven ({why}), so the boot loader was not changed")],
-                            });
-                            return Ok(ExitCode::SUCCESS);
-                        }
-                        Err(_) => {
+                        Proof::Proven => break,
+                        Proof::NotYet(_) if started.elapsed() < WAIT => {
                             let signalled = match &wake {
                                 Some(w) => w.wait(delay),
                                 None => {
@@ -297,6 +288,15 @@ fn run(cli: Cli) -> Result<ExitCode> {
                                 return Ok(ExitCode::SUCCESS);
                             }
                             delay = (delay * 2).min(POLL_MAX);
+                        }
+                        Proof::NotYet(why) | Proof::Never(why) => {
+                            report(&Refresh {
+                                schema_version: 1,
+                                loader: "waited".into(),
+                                firmware_entry: None,
+                                notes: vec![format!("this boot is not proven ({why}), so the boot loader was not changed")],
+                            });
+                            return Ok(ExitCode::SUCCESS);
                         }
                     }
                 }
