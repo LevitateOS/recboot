@@ -209,13 +209,18 @@ impl Layout {
         })
     }
 
-    /// A firmware entry's file path (`\EFI\...`) is one of ours: under
-    /// `\EFI\<ID>\`, or recab 1.0's `\EFI\systemd\systemd-boot*.efi` while
+    /// A firmware entry's file path (`\EFI\...`) is one of ours: our loader
+    /// or its `.previous` in `\EFI\<ID>\` (any other file there is someone
+    /// else's), or recab 1.0's `\EFI\systemd\systemd-boot*.efi` while
     /// that file is ours (which needs our own entries on the ESP, so a
     /// byte-identical Fedora loader on a shared ESP does not match).
     pub fn is_ours_entry_file(&self, file: &str) -> bool {
         let lower = crate::firmware::esp_relative(file).to_ascii_lowercase();
-        if lower.starts_with(&format!("efi/{}/", self.os.id)) {
+        // FAT ignores case, so the comparison does too.
+        if [self.loader_rel(), self.previous_rel()]
+            .iter()
+            .any(|rel| lower.eq_ignore_ascii_case(rel))
+        {
             return true;
         }
         lower.starts_with("efi/systemd/systemd-boot")
@@ -504,7 +509,7 @@ impl Layout {
             file: self.previous_rel(),
             description: format!("{} (previous boot loader)", self.os.name),
         });
-        // A write the firmware or the kernel refuses (EPERM, EROFS) is the
+        // A write the firmware or the kernel refuses (vars::Efi::write) is the
         // same fact as variables that cannot be written: a warning.
         match ensure_entries(efi, esp, &main, previous.as_ref(), first, |file| self.is_ours_entry_file(file)) {
             Err(err) if crate::is_unavailable(&err) => Ok(EntryState::CannotWrite(format!("{err:#}"))),

@@ -135,7 +135,8 @@ impl Efi {
 
     /// Write `data` with `attributes`, or remove the variable with `None`.
     /// Writes only when the value changes. A write the firmware or the
-    /// kernel refuses (EROFS, EPERM, EACCES) is [`crate::is_unavailable`].
+    /// kernel refuses (EROFS, EPERM, EACCES; a full or failing variable
+    /// store: ENOSPC, EIO, EINVAL) is [`crate::is_unavailable`].
     pub fn write(&self, name: &str, guid: &str, data: Option<&[u8]>) -> Result<()> {
         self.can_write().map_err(unavailable)?;
         let path = self.path(name, guid).expect("can_write checked the firmware");
@@ -147,7 +148,14 @@ impl Efi {
         let efivarfs = is_efivarfs(vars).with_context(context)?;
         let refused = |err: std::io::Error| -> anyhow::Error {
             match err.raw_os_error() {
-                Some(libc::EROFS | libc::EPERM | libc::EACCES) => {
+                Some(
+                    libc::EROFS
+                    | libc::EPERM
+                    | libc::EACCES
+                    | libc::ENOSPC
+                    | libc::EIO
+                    | libc::EINVAL,
+                ) => {
                     unavailable(format!("{}: {err}", context()))
                 }
                 _ => anyhow!(err).context(context()),

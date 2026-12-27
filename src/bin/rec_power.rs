@@ -70,6 +70,33 @@ fn shutdown_args(args: impl Iterator<Item = String>) -> Result<(Action, u64), St
     Ok((action, delay_secs.unwrap_or(0)))
 }
 
+fn help(name: &str) {
+    if name == "shutdown" {
+        println!("usage: shutdown [-h|-P|-r] [now|+MINUTES] [message]");
+        println!("  -h, -P  power off (the default)");
+        println!("  -r      restart");
+    } else {
+        println!("usage: {name} [options]");
+        println!("  -f, --force    restart or stop at once, without stopping the services");
+        println!("  -n, --no-sync  do not write the disks first");
+        println!("  -d SECONDS     wait this long first");
+        println!("  -p             power off");
+        println!("  --poweroff, --reboot, --halt  do this instead of what the name says");
+    }
+}
+
+/// An argument that is not understood stops nothing.
+fn refuse(name: &str, message: &str) -> ! {
+    eprintln!("{name}: {message}; see {name} --help");
+    std::process::exit(2);
+}
+
+fn delay(name: &str, value: &str) -> u64 {
+    value
+        .parse()
+        .unwrap_or_else(|_| refuse(name, &format!("-d takes a number of seconds, not '{value}'")))
+}
+
 fn main() {
     let mut args = std::env::args().peekable();
     let prog = args.next().unwrap_or_default();
@@ -77,9 +104,12 @@ fn main() {
     let mut force = false;
     let mut no_sync = false;
     let mut delay_secs: u64 = 0;
+    let name = prog.rsplit('/').next().unwrap_or_default();
 
-    if prog.rsplit('/').next() == Some("shutdown")
-        && args.peek().is_none_or(|arg| arg != "--version")
+    if name == "shutdown"
+        && args
+            .peek()
+            .is_none_or(|arg| arg != "--version" && arg != "--help")
     {
         match shutdown_args(args.by_ref()) {
             Ok((asked, delay)) => {
@@ -99,31 +129,29 @@ fn main() {
                 println!("rec-power {}", env!("CARGO_PKG_VERSION"));
                 return;
             }
-            "--poweroff" => action = Some(Action::PowerOff),
+            "--help" | "-h" => return help(name),
+            "--poweroff" | "-p" => action = Some(Action::PowerOff),
             "--reboot" => action = Some(Action::Reboot),
             "--halt" => action = Some(Action::Halt),
             "-f" | "--force" => force = true,
             "-n" | "--no-sync" => no_sync = true,
-            "-w" | "-i" => {}
-            "-d" => {
-                if let Some(v) = args.next() {
-                    delay_secs = v.parse().unwrap_or(0);
-                }
-            }
-            other if other.starts_with("-d") => {
-                delay_secs = other[2..].parse().unwrap_or(0);
-            }
+            // Scripts pass these; nothing here depends on them.
+            "-i" | "--no-wall" | "--no-wtmp" | "now" => {}
+            "-d" => delay_secs = delay(name, &args.next().unwrap_or_default()),
+            other if other.starts_with("-d") => delay_secs = delay(name, &other[2..]),
             other if other.starts_with('-') && other.len() > 1 && !other.starts_with("--") => {
                 for ch in other[1..].chars() {
                     match ch {
                         'f' => force = true,
                         'n' => no_sync = true,
-                        'w' | 'i' => {}
-                        _ => {}
+                        'p' => action = Some(Action::PowerOff),
+                        'i' => {}
+                        'h' => return help(name),
+                        _ => refuse(name, &format!("-{ch} is not supported")),
                     }
                 }
             }
-            _ => {}
+            other => refuse(name, &format!("{other} is not supported")),
         }
     }
 

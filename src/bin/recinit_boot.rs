@@ -1070,6 +1070,51 @@ fn copy_all(src: &Path, dst: &Path) -> Result<(), String> {
         .and_then(|s| if s.success() { Ok(()) } else { Err(format!("cp -a exit {s}")) })
 }
 
+/// Put the extended attributes of `src` and everything in it on its copy
+/// `dst`: BusyBox `cp -a` leaves them out, and with them an overlay's mark
+/// that a folder hides the shipped one, and ACLs.
+fn copy_xattrs(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let c_path = |path: &Path| {
+        CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))
+    };
+    let size = |n: isize| usize::try_from(n).map_err(|_| std::io::Error::last_os_error());
+    let (from, to) = (c_path(src)?, c_path(dst)?);
+    let len = size(unsafe { libc::llistxattr(from.as_ptr(), std::ptr::null_mut(), 0) })?;
+    let mut names = vec![0u8; len];
+    let len = size(unsafe { libc::llistxattr(from.as_ptr(), names.as_mut_ptr().cast(), len) })?;
+    for name in names[..len].split_inclusive(|b| *b == 0) {
+        let name = CStr::from_bytes_with_nul(name)
+            .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+        let len = size(unsafe {
+            libc::lgetxattr(from.as_ptr(), name.as_ptr(), std::ptr::null_mut(), 0)
+        })?;
+        let mut value = vec![0u8; len];
+        let len = size(unsafe {
+            libc::lgetxattr(from.as_ptr(), name.as_ptr(), value.as_mut_ptr().cast(), len)
+        })?;
+        if unsafe { libc::lsetxattr(to.as_ptr(), name.as_ptr(), value.as_ptr().cast(), len, 0) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    if fs::symlink_metadata(src)?.is_dir() {
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            copy_xattrs(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Write everything on the filesystem of `folder` to disk.
+fn sync_filesystem(folder: &Path) -> std::io::Result<()> {
+    let file = File::open(folder)?;
+    if unsafe { libc::syncfs(file.as_raw_fd()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Settings overlay (/etc shared across A/B roots)
 // ---------------------------------------------------------------------------
@@ -1317,7 +1362,9 @@ fn remove_hash_links(ctx: &SettingsCtx<'_>, rel: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn restore_saved(ctx: &SettingsCtx<'_>, name: &str) -> Result<(), String> {
+/// `Ok(Some(reason))`: the restore failed and the settings from before it are
+/// in place. `Err`: they are not, or the overlay cannot be used.
+fn restore_saved(ctx: &SettingsCtx<'_>, name: &str) -> Result<Option<String>, String> {
     let number = name
         .strip_prefix(&ctx.cfg.settings_saved_prefix)
         .or_else(|| name.strip_prefix(&ctx.cfg.settings_save_point_prefix))
@@ -1327,7 +1374,7 @@ fn restore_saved(ctx: &SettingsCtx<'_>, name: &str) -> Result<(), String> {
             "WARNING: ignoring the settings request 'restore {name}': not {}<serial> or {}<UTC time>",
             ctx.cfg.settings_saved_prefix, ctx.cfg.settings_save_point_prefix
         ));
-        return Ok(());
+        return Ok(None);
     }
     let saved = ctx.settings_dir.join(name);
     if is_symlink(&saved) || !saved.is_dir() {
@@ -1335,44 +1382,46 @@ fn restore_saved(ctx: &SettingsCtx<'_>, name: &str) -> Result<(), String> {
             "WARNING: ignoring the settings request 'restore {name}': {} does not exist",
             strip_newroot(ctx.cfg, &saved)
         ));
-        return Ok(());
+        return Ok(None);
     }
     let base = ctx.settings_dir.join(&ctx.cfg.settings_set_aside_dir).join(&ctx.boot_id);
     if fs::create_dir_all(&base).is_err() {
-        return Err(format!(
+        return Ok(Some(format!(
             "there is no free place in {} for the current settings, so {name} cannot be restored",
             strip_newroot(ctx.cfg, &base)
-        ));
+        )));
     }
     let Some(aside) = aside_name(ctx.cfg, &base, &ctx.cfg.settings_upper) else {
-        return Err(format!(
+        return Ok(Some(format!(
             "there is no free place in {} for the current settings, so {name} cannot be restored",
             strip_newroot(ctx.cfg, &base)
-        ));
+        )));
     };
     let away = base.join(&aside);
     list_moved(ctx.cfg, &base, &aside);
     if fs::rename(&ctx.upper, &away).is_err() {
         unlist_moved(ctx.cfg, &base);
-        return Err(format!(
+        return Ok(Some(format!(
             "moving the current settings aside to restore {name} failed"
-        ));
+        )));
     }
     let mk_res = fs::create_dir(&ctx.upper).and_then(|()| fs::set_permissions(&ctx.upper, fs::Permissions::from_mode(0o755)));
     let cp_res = mk_res
         .map_err(|e| e.to_string())
-        .and_then(|()| copy_all(&saved.join("."), &ctx.upper));
+        .and_then(|()| copy_all(&saved.join("."), &ctx.upper))
+        .and_then(|()| copy_xattrs(&saved, &ctx.upper).map_err(|e| e.to_string()));
     if cp_res.is_err() {
+        let failed = format!("copying {name} into place failed");
         let _ = fs::remove_dir_all(&ctx.upper);
         if fs::rename(&away, &ctx.upper).is_ok() {
             unlist_moved(ctx.cfg, &base);
-        } else {
-            msg(&format!(
-                "WARNING: moving the current settings back from {} failed",
-                strip_newroot(ctx.cfg, &away)
-            ));
+            return Ok(Some(failed));
         }
-        return Err(format!("copying {name} into place failed"));
+        msg(&format!(
+            "WARNING: moving the current settings back from {} failed",
+            strip_newroot(ctx.cfg, &away)
+        ));
+        return Err(failed);
     }
     let _ = fs::remove_dir_all(&ctx.work);
     if fs::create_dir(&ctx.work)
@@ -1387,13 +1436,15 @@ fn restore_saved(ctx: &SettingsCtx<'_>, name: &str) -> Result<(), String> {
         "Restored the settings saved as {name} (the saved copy stays for another restore). The settings before it are in {}",
         strip_newroot(ctx.cfg, &away)
     ));
-    Ok(())
+    Ok(None)
 }
 
-fn apply_requests(ctx: &SettingsCtx<'_>) -> Result<(), String> {
+/// The reason when a restore failed and was given up, the current settings
+/// staying in use.
+fn apply_requests(ctx: &SettingsCtx<'_>) -> Result<Option<String>, String> {
     let file = ctx.settings_dir.join(&ctx.cfg.settings_requests);
     if !l_exists(&file) {
-        return Ok(());
+        return Ok(None);
     }
     if is_symlink(&file) || !file.is_file() {
         msg(&format!(
@@ -1401,7 +1452,7 @@ fn apply_requests(ctx: &SettingsCtx<'_>) -> Result<(), String> {
             strip_newroot(ctx.cfg, &file)
         ));
         let _ = fs::remove_file(&file).or_else(|_| fs::remove_dir_all(&file));
-        return Ok(());
+        return Ok(None);
     }
     // Not read is not empty: the file is removed below.
     let text = fs::read(&file)
@@ -1418,9 +1469,15 @@ fn apply_requests(ctx: &SettingsCtx<'_>) -> Result<(), String> {
             msg(&format!("WARNING: ignoring the unknown settings request '{line}'"));
         }
     }
+    let mut given_up = None;
     if !restore.is_empty() {
-        restore_saved(ctx, &restore)
+        given_up = restore_saved(ctx, &restore)
             .map_err(|e| format!("{e} (the requests stay for the next boot)"))?;
+    }
+    if let Some(reason) = &given_up {
+        msg(&format!(
+            "WARNING: {reason}; the current settings stay in use. Ask for the restore again when the cause is gone."
+        ));
     }
     for line in text.lines() {
         if let Some(rel) = line.strip_prefix("reset ") {
@@ -1434,13 +1491,20 @@ fn apply_requests(ctx: &SettingsCtx<'_>) -> Result<(), String> {
             }
         }
     }
+    // What the requests copied and moved is on disk before they are dropped.
+    if let Err(e) = sync_filesystem(&ctx.settings_dir) {
+        msg(&format!(
+            "WARNING: writing /var to disk failed ({e}); the settings requests run again at the next boot"
+        ));
+        return Ok(given_up);
+    }
     if fs::remove_file(&file).is_err() {
         msg(&format!(
             "WARNING: removing {} failed; its requests run again at the next boot",
             strip_newroot(ctx.cfg, &file)
         ));
     }
-    Ok(())
+    Ok(given_up)
 }
 
 fn mount_settings_overlay(ctx: &SettingsCtx<'_>) -> Result<(), String> {
@@ -1589,7 +1653,9 @@ fn settings_mount(cfg: &Config, cmd: &Cmdline) -> Result<(String, String), Strin
                     .map_err(|_| format!("creating {} failed", strip_newroot(cfg, d)))?;
             }
         }
-        apply_requests(&ctx)?;
+        if let Some(reason) = apply_requests(&ctx)? {
+            ctx.note = format!("{reason}; the current settings are in use");
+        }
         for rel in &cfg.settings_set_aside {
             set_aside(&ctx, rel)?;
         }
@@ -2007,6 +2073,8 @@ fn boot() -> ! {
             if copy_all(&PathBuf::from(&cfg.newroot).join("root"), &staging).is_err() {
                 fail(&cfg, &cmd, "Preserving root's home failed");
             }
+            // On disk before the folder appears: it is never copied again.
+            let _ = sync_filesystem(Path::new(&var_dst));
             if fs::rename(&staging, &roothome).is_err() {
                 fail(&cfg, &cmd, "Publishing root's home failed");
             }
