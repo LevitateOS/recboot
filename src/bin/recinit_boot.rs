@@ -481,7 +481,7 @@ fn probe_fs(dev_path: &str) -> (Option<String>, Option<String>, Option<String>, 
 
 fn blkid_export(dev_path: &str) -> (Option<String>, Option<String>, Option<String>) {
     let Ok(out) = Command::new("/usr/sbin/blkid")
-        .args(["-c", "/dev/null", "-o", "export", dev_path])
+        .args(["-c", "/dev/null", "-o", "export", "--", dev_path])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -512,7 +512,7 @@ fn blkid_export(dev_path: &str) -> (Option<String>, Option<String>, Option<Strin
 
 fn blkid_value(dev_path: &str, tag: &str) -> Option<String> {
     let out = Command::new("/usr/sbin/blkid")
-        .args(["-c", "/dev/null", "-o", "value", "-s", tag, dev_path])
+        .args(["-c", "/dev/null", "-o", "value", "-s", tag, "--", dev_path])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -701,7 +701,7 @@ const FSCK_NOTE_AFTER: Duration = Duration::from_secs(5);
 /// 137. Without a limit (the root and /var) it runs to its end.
 fn e2fsck(dev_path: &str, limit: Option<u64>) -> i32 {
     let mut child = match Command::new("/usr/sbin/e2fsck")
-        .args(["-p", dev_path])
+        .args(["-p", "--", dev_path])
         .stdin(Stdio::null())
         .spawn()
     {
@@ -743,7 +743,7 @@ fn open_luks_key(dev: &str, name: &str, keyfile: &str) -> bool {
     let _ = fs::create_dir_all("/run/cryptsetup");
     Command::new("/usr/sbin/cryptsetup")
         .env("DM_DISABLE_UDEV", "1")
-        .args(["open", "--key-slot", "2", "--key-file", keyfile, dev, name])
+        .args(["open", "--key-slot", "2", "--key-file", keyfile, "--", dev, name])
         .status()
         .is_ok_and(|s| s.success())
 }
@@ -860,6 +860,13 @@ fn open_luks_prompt(cfg: &Config, dev: &str, name: &str, label: &str, initial_la
         (state.opened_by.clone(), state.gave_up && !state.fault)
     };
     unlock.wait_until(Duration::from_secs(2), |state| state.asking == 0);
+    let survivors: Vec<libc::pid_t> = unlock.lock().children.clone();
+    if !survivors.is_empty() {
+        for pid in survivors {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        unlock.wait_until(Duration::from_secs(2), |state| state.asking == 0);
+    }
     if let Some(winner) = &opened_by {
         for con in consoles.iter().filter(|con| *con != winner) {
             if let Ok(mut tty) = open_tty(con) {
@@ -876,7 +883,7 @@ fn open_luks_prompt(cfg: &Config, dev: &str, name: &str, label: &str, initial_la
     // cryptsetup also exits 1 on a header it cannot read: that is a fault.
     Err(gave_up
         && Command::new("/usr/sbin/cryptsetup")
-            .args(["isLuks", dev])
+            .args(["isLuks", "--", dev])
             .status()
             .is_ok_and(|s| s.success()))
 }
@@ -933,7 +940,7 @@ fn ask_passphrase(
             }
             let child = Command::new("/usr/sbin/cryptsetup")
                 .env("DM_DISABLE_UDEV", "1")
-                .args(["open", "--tries", "1", dev, name])
+                .args(["open", "--tries", "1", "--", dev, name])
                 .stdin(Stdio::from(input))
                 .stdout(Stdio::from(output))
                 .stderr(Stdio::from(errors))
@@ -1653,16 +1660,30 @@ fn settings_mount(cfg: &Config, cmd: &Cmdline) -> Result<(String, String), Strin
             let mut final_why = why;
             if final_why.is_none() {
                 let dst = ctx.upper.join(file);
-                if fs::copy(&src, &dst).is_err() {
+                let copy_res: std::io::Result<()> = (|| {
+                    use std::os::fd::AsRawFd;
+                    use std::os::unix::fs::MetadataExt;
+                    let meta = fs::metadata(&src)?;
+                    let bytes = fs::read(&src)?;
+                    let mut out = OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                        .mode(0o600)
+                        .open(&dst)?;
+                    out.write_all(&bytes)?;
+                    let fd = out.as_raw_fd();
+                    if unsafe { libc::fchown(fd, meta.uid(), meta.gid()) } != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if unsafe { libc::fchmod(fd, (meta.mode() & 0o7777) as libc::mode_t) } != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                })();
+                if copy_res.is_err() {
                     let _ = fs::remove_file(&dst);
                     final_why = Some("copying it failed");
-                } else if let Ok(meta) = fs::metadata(&src) {
-                    let _ = fs::set_permissions(&dst, meta.permissions());
-                    unsafe {
-                        use std::os::unix::fs::MetadataExt;
-                        let c_dst = CString::new(dst.as_os_str().as_bytes()).unwrap();
-                        libc::chown(c_dst.as_ptr(), meta.uid(), meta.gid());
-                    }
                 }
             }
             if let Some(w) = final_why {
@@ -1732,11 +1753,32 @@ fn settings_mount(cfg: &Config, cmd: &Cmdline) -> Result<(String, String), Strin
 /// and go back, and not after the initramfs is gone.
 fn init_resolves(newroot: &str, init: &str) -> bool {
     Command::new("/bin/busybox")
-        .args(["chroot", newroot, "/bin/sh", "-c"])
-        .arg(format!("test -x {init}"))
+        .args(["chroot", newroot, "/bin/sh", "-c", "test -x \"$1\"", "_", init])
         .stdin(Stdio::null())
         .status()
         .is_ok_and(|s| s.success())
+}
+
+fn ensure_stdio_null() {
+    let is_closed = |fd: libc::c_int| unsafe {
+        libc::fcntl(fd, libc::F_GETFD) < 0
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::EBADF)
+    };
+    if !(0..=2).any(is_closed) {
+        return;
+    }
+    let null_fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDWR) };
+    if null_fd < 0 {
+        return;
+    }
+    for fd in 0..=2 {
+        if is_closed(fd) {
+            unsafe { libc::dup2(null_fd, fd) };
+        }
+    }
+    if null_fd > 2 {
+        unsafe { libc::close(null_fd) };
+    }
 }
 
 fn canonical_dev(path: &str) -> String {
@@ -1751,6 +1793,7 @@ fn mount_early_vfs() {
     let sys = mount_fs("sysfs", "/sys", "sysfs", 0, None);
     // CONFIG_DEVTMPFS_MOUNT is for a kernel without an initramfs.
     let dev = mount_fs("devtmpfs", "/dev", "devtmpfs", 0, None);
+    ensure_stdio_null();
     if fs::metadata("/dev/console").is_ok_and(|m| m.file_type().is_char_device()) {
         if let Ok(con) = OpenOptions::new().read(true).write(true).open("/dev/console") {
             // One of the three itself when the kernel left them closed.
@@ -1801,9 +1844,11 @@ fn native_switch_root(newroot: &str, init_path: &str) -> std::io::Result<std::co
     let root_dev = fs::metadata("/")?.dev();
     let newroot_dev = fs::metadata(newroot)?.dev();
     // Everything on / is deleted next: only ever an initramfs.
+    const RAMFS_MAGIC: i64 = 0x8584_58f6;
+    const TMPFS_MAGIC: i64 = 0x0102_1994;
     let mut fs_of_root: libc::statfs = unsafe { std::mem::zeroed() };
     let in_memory = unsafe { libc::statfs(c"/".as_ptr(), &mut fs_of_root) } == 0
-        && matches!(fs_of_root.f_type as u32, 0x8584_58f6 | 0x0102_1994);
+        && matches!(fs_of_root.f_type as i64, RAMFS_MAGIC | TMPFS_MAGIC);
     if newroot_dev == root_dev || !in_memory {
         return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
     }
@@ -1846,6 +1891,7 @@ pub unsafe extern "C" fn main(argc: libc::c_int, argv: *const *const libc::c_cha
 }
 
 fn boot() -> ! {
+    ensure_stdio_null();
     mount_early_vfs();
     let cfg = Config::from_env();
     msg(&cfg.boot_banner);

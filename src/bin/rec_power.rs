@@ -7,6 +7,7 @@
 //! As `shutdown` it takes that command's options and time instead
 //! ([`shutdown_args`]).
 
+use std::os::unix::process::CommandExt;
 use std::process::Command;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -207,7 +208,7 @@ fn main() {
     let pid_fd = unsafe {
         libc::open(
             c"/run/rec-power.pid".as_ptr(),
-            libc::O_CREAT | libc::O_RDWR | libc::O_CLOEXEC,
+            libc::O_CREAT | libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOFOLLOW,
             0o644 as libc::mode_t,
         )
     };
@@ -227,7 +228,19 @@ fn main() {
         // Keep pid_fd open so the flock holds for the entire shutdown.
     }
     let _ = std::env::set_current_dir("/");
-    let _ = Command::new("/sbin/openrc").arg("shutdown").status();
+    let mut cmd = Command::new("/sbin/openrc");
+    cmd.arg("shutdown");
+    // SAFETY: pre_exec runs only async-signal-safe `libc::signal` to restore
+    // default dispositions ignored by this detached shutdown helper.
+    unsafe {
+        cmd.pre_exec(|| {
+            for sig in [libc::SIGHUP, libc::SIGTERM, libc::SIGINT] {
+                libc::signal(sig, libc::SIG_DFL);
+            }
+            Ok(())
+        });
+    }
+    let _ = cmd.status();
 
     if !no_sync {
         unsafe { libc::sync() };

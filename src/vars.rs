@@ -10,7 +10,9 @@ use anyhow::{anyhow, Context, Result};
 use std::ffi::CString;
 use std::fs;
 use std::io::{ErrorKind, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use crate::error::unavailable;
@@ -161,7 +163,7 @@ impl Efi {
                 _ => anyhow!(err).context(context()),
             }
         };
-        if efivarfs && path.exists() {
+        if efivarfs && fs::symlink_metadata(&path).is_ok() {
             clear_immutable(&path).map_err(refused)?;
         }
         let Some(data) = data else {
@@ -173,16 +175,36 @@ impl Efi {
         let mut bytes = ATTRIBUTES.to_le_bytes().to_vec();
         bytes.extend_from_slice(data);
         if !efivarfs {
-            return fs::write(&path, &bytes).map_err(refused);
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                if meta.file_type().is_symlink() {
+                    return Err(refused(std::io::Error::from_raw_os_error(libc::ELOOP)));
+                }
+            }
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&path)
+                .map_err(refused)?;
+            return file.write_all(&bytes).map_err(refused);
         }
         // efivarfs replaces a variable with each complete write; never truncated.
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&path)
             .map_err(refused)?;
-        let written = file.write(&bytes).map_err(refused)?;
+        verify_efivarfs_fd(file.as_raw_fd()).map_err(refused)?;
+        let written = loop {
+            match file.write(&bytes) {
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                other => break other,
+            }
+        }
+        .map_err(refused)?;
         if written != bytes.len() {
             return Err(anyhow!("short write ({written} of {} bytes)", bytes.len())).with_context(context);
         }
@@ -242,20 +264,50 @@ fn is_efivarfs(dir: &Path) -> std::io::Result<bool> {
     Ok(st.f_type as i64 == EFIVARFS_MAGIC)
 }
 
+fn verify_efivarfs_fd(fd: libc::c_int) -> std::io::Result<()> {
+    // SAFETY: fstatfs writes one struct this function owns.
+    let mut st: libc::statfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatfs(fd, &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if st.f_type as i64 != EFIVARFS_MAGIC {
+        return Err(std::io::Error::from_raw_os_error(libc::EINVAL));
+    }
+    Ok(())
+}
+
 /// efivarfs marks variables immutable: clear that before changing one.
 fn clear_immutable(path: &Path) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-    let file = fs::File::open(path)?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    let fd = file.as_raw_fd();
+    verify_efivarfs_fd(fd)?;
     let mut flags: libc::c_int = 0;
     // SAFETY: FS_IOC_GETFLAGS/SETFLAGS read and write one int on an open fd.
     unsafe {
-        if libc::ioctl(file.as_raw_fd(), libc::FS_IOC_GETFLAGS, &mut flags) != 0 {
-            return Err(std::io::Error::last_os_error());
+        loop {
+            if libc::ioctl(fd, libc::FS_IOC_GETFLAGS, &mut flags) == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
         }
         if flags & FS_IMMUTABLE_FL != 0 {
             flags &= !FS_IMMUTABLE_FL;
-            if libc::ioctl(file.as_raw_fd(), libc::FS_IOC_SETFLAGS, &flags) != 0 {
-                return Err(std::io::Error::last_os_error());
+            loop {
+                if libc::ioctl(fd, libc::FS_IOC_SETFLAGS, &flags) == 0 {
+                    break;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() == ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
             }
         }
     }
