@@ -111,6 +111,10 @@ This builds all three programs. The systems carry them as static programs (`--ta
 | `shipped-loaders` | the boot loaders the released systems carried |
 | `dist/` | the `recboot-refresh` service for systemd and OpenRC |
 
+## Package
+
+[recboot.rhai](recboot.rhai) is its Recipe package. There is one archive for systemd and one for OpenRC, each the installed tree: the trees LevitateOS's `install-tools` recipe makes of `recboot` (with [dist/](dist/)), `recinit-boot` and, for OpenRC, `rec-power`, and `usr/share/licenses/recboot/` with `LICENSE-MIT`, `LICENSE-APACHE` and the build's `THIRD-PARTY-LICENSES.txt`. The links that switch a service on are relative in the archive; Recipe refuses an absolute one.
+
 ## License
 
 [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), whichever you prefer.
