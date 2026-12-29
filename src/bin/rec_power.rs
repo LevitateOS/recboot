@@ -168,11 +168,10 @@ fn main() {
         std::process::exit(1);
     }
 
-    if delay_secs > 0 {
-        std::thread::sleep(std::time::Duration::from_secs(delay_secs));
-    }
-
     if force {
+        if delay_secs > 0 {
+            std::thread::sleep(std::time::Duration::from_secs(delay_secs));
+        }
         if !no_sync {
             unsafe { libc::sync() };
         }
@@ -185,7 +184,7 @@ fn main() {
     }
 
     // Detach into a new session so closing the calling shell or SSH session
-    // never interrupts `/sbin/openrc shutdown`.
+    // never interrupts the delay or `/sbin/openrc shutdown`.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         eprintln!(
@@ -203,6 +202,10 @@ fn main() {
         for sig in [libc::SIGHUP, libc::SIGTERM, libc::SIGINT, libc::SIGPIPE] {
             libc::signal(sig, libc::SIG_IGN);
         }
+    }
+
+    if delay_secs > 0 {
+        std::thread::sleep(std::time::Duration::from_secs(delay_secs));
     }
 
     let pid_fd = unsafe {

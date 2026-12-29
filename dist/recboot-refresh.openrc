@@ -14,11 +14,19 @@ output_logger="logger -t recboot -p daemon.info"
 error_logger="logger -t recboot -p daemon.warning"
 extra_commands="run_refresh"
 
+start_pre() {
+    # Skip spawning a background service on non-EFI systems (matches
+    # systemd's ConditionPathIsDirectory=/sys/firmware/efi).
+    [ -d /sys/firmware/efi ]
+}
+
 run_refresh() {
     [ -d /sys/firmware/efi ] || { mark_service_inactive; return 0; }
     /usr/bin/recboot refresh --after-boot &
     refresh_pid=$!
-    trap 'kill "$refresh_pid" 2>/dev/null || :; wait "$refresh_pid" || :; exit 1' HUP INT TERM
+    # Stopping the service (e.g. during shutdown) cleanly stops recboot and
+    # marks the service inactive rather than failed.
+    trap 'kill "$refresh_pid" 2>/dev/null || :; wait "$refresh_pid" || :; mark_service_inactive; exit 0' HUP INT TERM
     result=0
     wait "$refresh_pid" || result=$?
     trap - HUP INT TERM
