@@ -10,4 +10,4 @@ f76c37a5a2e587a29a352be16aabf04b78f5b94b47c49da5c29feadaed22473a levitateos 1.0 
 bd5b835b3460db8f09b40cf061906d5e098d0fb5e2107c2c8eec45b28d9e0059 acornos 1.0 systemd-bootx64.efi 262.2-0
 df0d281ce1053e7cd36b1873c5fd5181107a6a07ae5bf1b4206508d0685f7fa2 emberos 1.0 systemd-bootx64.efi 257-33.el10.rocky.0.1-g814fec9
 ae7ab6fa60aa69769312dcc1666fc8880f8306626d58a0c81057068b3d83e146 emberos 1.3 systemd-bootx64.efi 257-33.el10_3.4.rocky.0.1-gc4b89e4
-41d3d21ee9dd646e731b23bc3fa51a04c89b6d57b99f9eb58b56dea069f1c672 bloodloss 1.0 systemd-bootx64.efi 262.2-1.fc45
+41d3d21ee9dd646e731b23bc3fa51a04c89b6d57b99f9eb58b56dea069f1c672 bloodloss 1.4 systemd-bootx64.efi 262.2-1.fc45
