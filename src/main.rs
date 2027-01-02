@@ -36,6 +36,7 @@ struct SignalWake {
     read_fd: RawFd,
     write_fd: RawFd,
     inotify_fd: Option<RawFd>,
+    watching_parent: std::cell::Cell<bool>,
 }
 
 impl SignalWake {
@@ -52,7 +53,7 @@ impl SignalWake {
             libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut());
             libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
         }
-        let inotify_fd = unsafe {
+        let (inotify_fd, watching_parent) = unsafe {
             let fd = libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC);
             if fd >= 0 {
                 let wd = libc::inotify_add_watch(
@@ -61,19 +62,29 @@ impl SignalWake {
                     libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE,
                 );
                 if wd >= 0 {
-                    Some(fd)
+                    (Some(fd), false)
                 } else {
-                    libc::close(fd);
-                    None
+                    let pwd = libc::inotify_add_watch(
+                        fd,
+                        c"/run".as_ptr(),
+                        libc::IN_CREATE | libc::IN_MOVED_TO,
+                    );
+                    if pwd >= 0 {
+                        (Some(fd), true)
+                    } else {
+                        libc::close(fd);
+                        (None, false)
+                    }
                 }
             } else {
-                None
+                (None, false)
             }
         };
         Some(Self {
             read_fd: fds[0],
             write_fd: fds[1],
             inotify_fd,
+            watching_parent: std::cell::Cell::new(watching_parent),
         })
     }
 
@@ -101,6 +112,18 @@ impl SignalWake {
         if rc > 0 && nfds == 2 && (pfds[1].revents & libc::POLLIN != 0) {
             let mut drain = [0u8; 512];
             while unsafe { libc::read(pfds[1].fd, drain.as_mut_ptr().cast(), drain.len()) } > 0 {}
+            if self.watching_parent.get() && Path::new("/run/recab").is_dir() {
+                let wd = unsafe {
+                    libc::inotify_add_watch(
+                        pfds[1].fd,
+                        c"/run/recab".as_ptr(),
+                        libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE,
+                    )
+                };
+                if wd >= 0 {
+                    self.watching_parent.set(false);
+                }
+            }
         }
         false
     }
@@ -189,21 +212,30 @@ struct Refresh {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let json = matches!(cli.cmd, Cmd::Status { json: true } | Cmd::Refresh { json: true, .. });
     match run(cli) {
         Ok(code) => code,
         Err(err) => {
-            eprintln!("recboot: {err:#}");
             let denied = err
                 .chain()
                 .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
                 .any(|cause| cause.kind() == std::io::ErrorKind::PermissionDenied);
-            ExitCode::from(if recboot::is_refused(&err) {
+            let exit = if recboot::is_refused(&err) {
                 21
             } else if denied {
                 13
             } else {
                 1
-            })
+            };
+            if json {
+                eprintln!(
+                    "{}",
+                    serde_json::json!({ "error": format!("{err:#}"), "code": exit })
+                );
+            } else {
+                eprintln!("recboot: {err:#}");
+            }
+            ExitCode::from(exit)
         }
     }
 }
@@ -323,12 +355,14 @@ fn run(cli: Cli) -> Result<ExitCode> {
                     Ok(ExitCode::SUCCESS)
                 }
                 Err(err) => {
-                    report(&Refresh {
-                        schema_version: 1,
-                        loader: format!("failed: {err:#}"),
-                        firmware_entry: None,
-                        notes: Vec::new(),
-                    });
+                    if !json {
+                        report(&Refresh {
+                            schema_version: 1,
+                            loader: format!("failed: {err:#}"),
+                            firmware_entry: None,
+                            notes: Vec::new(),
+                        });
+                    }
                     Err(err)
                 }
             }

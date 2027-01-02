@@ -107,11 +107,17 @@ pub fn mok(efi: &Efi, esp: &Path, os: &Os) -> Mok {
     }
 }
 
-/// Whether an `EFI_SIGNATURE_LIST` blob holds `cert` as one entry's data.
+/// `EFI_CERT_X509_GUID` (`a5c059a1-94e4-4aa7-87b5-ab155c2bf072`) in EFI LE byte order.
+const EFI_CERT_X509_GUID: [u8; 16] = [
+    0xa1, 0x59, 0xc0, 0xa5, 0xe4, 0x94, 0xa7, 0x4a, 0x87, 0xb5, 0xab, 0x15, 0x5c, 0x2b, 0xf0, 0x72,
+];
+
+/// Whether an `EFI_SIGNATURE_LIST` blob holds `cert` as one X.509 entry's data.
 /// Lists are walked by their stated sizes; anything short or inconsistent
 /// reads as "not there" rather than an error.
 fn mok_contains(mut list: &[u8], cert: &[u8]) -> bool {
     while list.len() >= 28 {
+        let sig_type = &list[..16];
         let u32_at = |at: usize| u32::from_le_bytes(list[at..at + 4].try_into().unwrap_or([0; 4])) as usize;
         let total = u32_at(16);
         let header = u32_at(20);
@@ -119,13 +125,15 @@ fn mok_contains(mut list: &[u8], cert: &[u8]) -> bool {
         if total < 28 + header || entry < 16 || total > list.len() {
             return false;
         }
-        let mut entries = &list[28 + header..total];
-        while entries.len() >= entry {
-            // Each entry is a 16-byte owner GUID plus the signature data.
-            if entries.get(16..entry).is_some_and(|data| data == cert) {
-                return true;
+        if sig_type == EFI_CERT_X509_GUID {
+            let mut entries = &list[28 + header..total];
+            while entries.len() >= entry {
+                // Each entry is a 16-byte owner GUID plus the signature data.
+                if entries.get(16..entry).is_some_and(|data| data == cert) {
+                    return true;
+                }
+                entries = &entries[entry..];
             }
-            entries = &entries[entry..];
         }
         list = &list[total..];
     }
