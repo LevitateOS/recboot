@@ -9,6 +9,9 @@
 //! It is a base tool of LevitateOS, EmberOS and AcornOS, so every update brings the newest copy to
 //! every installed system, in both install modes.
 
+#[cfg(feature = "boot-archive")]
+pub mod boot_archive;
+pub mod entry;
 pub mod error;
 pub mod esp;
 pub mod firmware;
